@@ -8,8 +8,11 @@ Covers the two required additions from the打回 + spec §5 counter-examples:
   one claim's many verified evidences counting once, cohort window
   isolation, and the (40,10)->80% non-symmetric share.
 
-All samples are in-memory; no DB, no model, no provider.
+All samples are synthetic; no production DB, model or provider.
 """
+import csv
+import json
+import sqlite3
 import subprocess
 import sys
 from pathlib import Path
@@ -601,6 +604,84 @@ def _calendar(first, last):
             out.append(day.isoformat())
         day += timedelta(days=1)
     return out
+
+
+@pytest.mark.parametrize("shape", ["invalid-first", "single-and-dual", "two-dual"])
+def test_main_deduplicates_completed_reports_before_exit_metrics(
+    shape, tmp_path, monkeypatch, capsys,
+):
+    valid = _make_clean_report_pair(
+        short_eff_bull=True, short_eff_bear=True,
+        medium_eff_bull=True, medium_eff_bear=False,
+    )["result_data"]
+    trade_date = "2026-11-02"
+    first_time = trade_date + "T09:00:00"
+    later_time = trade_date + "T10:00:00"
+    kept_id, dropped_id, drop_time = "z-first", "a-later", later_time
+    kept_payload = valid
+    if shape == "invalid-first":
+        kept_payload = {
+            k: dict(unit, analysis_status="INVALID_RUN") for k, unit in valid.items()
+        }
+    elif shape == "single-and-dual":
+        kept_payload = dict(valid["short_term"], horizon="single")
+    else:
+        # Equal timestamps: the smaller ID wins even though inserted second.
+        kept_id, dropped_id, drop_time = "a-first", "z-later", first_time
+
+    def row(rid, payload, *, symbol="X", day=trade_date, status="completed", created=first_time):
+        return (rid, m.ACCOUNT, symbol, day, status, created, json.dumps({
+            **payload, "t_plus_5_status": "due_and_evaluated",
+            "t_plus_5_provenance": {"fetched_on": "2026-11-18"},
+        }))
+
+    kept = [
+        row(kept_id, kept_payload),
+        row("same-day-other-symbol", valid, symbol="Y"),
+        row("same-symbol-other-day", valid, day="2026-11-03"),
+        row("failed", {}, status="failed", created=None),
+    ]
+    dropped = row(dropped_id, valid, created=drop_time)
+    db = tmp_path / "reports.db"
+    cal = tmp_path / "calendar.json"
+    ids = tmp_path / "ids.json"
+    cal.write_text(json.dumps(_calendar("2026-11-02", "2026-11-18")))
+    with sqlite3.connect(db) as con:
+        con.execute("CREATE TABLE reports (id TEXT PRIMARY KEY, user_id TEXT, symbol TEXT, "
+                    "trade_date TEXT, status TEXT, created_at TEXT, result_data TEXT)")
+        con.executemany("INSERT INTO reports VALUES (?, ?, ?, ?, ?, ?, ?)", [dropped, *kept])
+    con.close()
+
+    args = [str(SCRIPT), "--db", str(db), "--calendar-json", str(cal),
+            "--as-of", "2026-11-18", "--json", "--all-history"]
+    ids.write_text(json.dumps([r[0] for r in kept]))
+    monkeypatch.setattr(sys, "argv", [*args, "--ids", str(ids)])
+    assert m.main() == 0
+    expected = json.loads(capsys.readouterr().out)
+    csv_dir = tmp_path / "csv"
+    monkeypatch.setattr(sys, "argv", [*args, "--csv-dir", str(csv_dir)])
+    assert m.main() == 0
+    actual = json.loads(capsys.readouterr().out)
+
+    for key in ("A1", "A2", "A3", "A4", "all_history_side_reading"):
+        assert actual[key] == expected[key]
+    assert actual["meta"]["clean_units"] == expected["meta"]["clean_units"]
+    assert actual["meta"]["units"] == expected["meta"]["units"] + 2
+    assert actual["meta"]["dedup_dropped_reports_count"] == 1
+    assert expected["meta"]["dedup_dropped_reports_count"] == 0
+    assert actual["A4"]["completed"] == 3
+    assert actual["A4"]["failed"] == 1
+    assert actual["A4"]["completion_rate_pct"] == 75.0
+    assert actual["B3"]["reports_total"] == 5
+    assert actual["dedup_dropped_reports"] == {dropped_id: kept_id}
+    assert expected["dedup_dropped_reports"] == {}
+    with (csv_dir / "units.csv").open(newline="", encoding="utf-8") as f:
+        units = list(csv.DictReader(f))
+    assert len(units) == actual["meta"]["units"]
+    assert [
+        (unit["report_id"], unit["dedup_kept_report_id"])
+        for unit in units if unit["dedup_kept_report_id"]
+    ] == [(dropped_id, kept_id)] * 2
 
 
 CAL = _calendar("2026-11-02", "2026-11-27")

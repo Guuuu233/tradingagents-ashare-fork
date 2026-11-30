@@ -13,6 +13,9 @@ gap. 口径以冻结稿为唯一基准。
 * Horizon tier labels use the full DAV-1322 quad cohort key
   ``decision_model.v1:evidence_contract.v2:price_basis.vendor_qfq:short`` /
   ``…:medium`` (never bare ``horizon:short``).
+* A1–A4 keep the earliest completed report per symbol and trade date (R1).
+  JSON ``dedup_dropped_reports`` maps dropped report IDs to kept report IDs.
+  The ``units.csv`` scan marks dropped rows with ``dedup_kept_report_id``.
 * A2 qualified-clean rate uses the same units the clean pipeline emits
   (``filter_v2_completed_reports``).
 * A3 is computed ONLY on the clean pool: a unit must pass the complete
@@ -232,6 +235,34 @@ def clean_units_of(report, lib):
 # --------------------------------------------------------------------------- #
 # Per-metric probes (only slim fields survive across rows)                     #
 # --------------------------------------------------------------------------- #
+
+def deduplicate_exit_samples(
+    reports_meta: list[dict], unit_rows: list[dict],
+    a3_stats: list[dict], t5_rows: list[dict],
+) -> tuple[list[dict], list[dict], list[dict], list[dict], dict[str, str]]:
+    """Apply the same report-level R1 selection to every A-metric input."""
+    completed_groups = defaultdict(list)
+    for report in reports_meta:
+        if report["status"] == "completed":
+            completed_groups[report["symbol"], report["trade_date"]].append(report)
+
+    dropped = {}
+    for group in completed_groups.values():
+        if len(group) > 1:
+            winner = min(group, key=lambda r: (str(r.get("created_at") or ""), r["id"]))
+            kept_id = winner["id"]
+            dropped.update((r["id"], kept_id) for r in group if r["id"] != kept_id)
+
+    if not dropped:
+        return reports_meta, unit_rows, a3_stats, t5_rows, dropped
+    return (
+        [r for r in reports_meta if r["id"] not in dropped],
+        [r for r in unit_rows if r["report_id"] not in dropped],
+        [r for r in a3_stats if r["report_id"] not in dropped],
+        [r for r in t5_rows if r["report_id"] not in dropped],
+        dropped,
+    )
+
 
 def metric_a1(units_rows):
     rows = [r for r in units_rows if r["executable"]]
@@ -1022,10 +1053,14 @@ def main():
         return reports_meta, unit_rows, a3_stats, t5_rows
 
     reports_meta, unit_rows, a3_stats, t5_rows = scan(args.start, args.end, want_units=True)
+    # B1–B3 and the total report/unit counts use the original scan.
+    a_meta, a_units, a_stats, a_t5, dropped = deduplicate_exit_samples(
+        reports_meta, unit_rows, a3_stats, t5_rows)
 
     all_hist = None
     if args.all_history:
-        h_meta, h_units, h_a3, h_t5 = scan(None, args.end, want_units=True)
+        h_meta, h_units, h_a3, h_t5, _ = deduplicate_exit_samples(
+            *scan(None, args.end, want_units=True))
         all_hist = {
             "reports": len(h_meta), "units": len(h_units),
             "a2": metric_a2(h_units, window_days=args.window_days),
@@ -1037,10 +1072,10 @@ def main():
     peak_mb = round(peak_holder["peak"] / 1024 / 1024, 1)
     tracemalloc.stop()
 
-    a1 = metric_a1(unit_rows)
-    a2 = metric_a2(unit_rows, window_days=args.window_days)
-    a3 = metric_a3(a3_stats, lib)
-    a4 = metric_a4(reports_meta, t5_rows, trade_dates, args.as_of)
+    a1 = metric_a1(a_units)
+    a2 = metric_a2(a_units, window_days=args.window_days)
+    a3 = metric_a3(a_stats, lib)
+    a4 = metric_a4(a_meta, a_t5, trade_dates, args.as_of)
     b1 = metric_b1(unit_rows)
     b2 = metric_b2(unit_rows)
     b3 = metric_b3(reports_meta)
@@ -1048,10 +1083,12 @@ def main():
     meta = {"db": str(Path(args.db).resolve()), "account": args.account,
             "start": args.start, "end": args.end, "as_of": args.as_of,
             "reports": len(reports_meta), "units": len(unit_rows),
-            "clean_units": len(a3_stats), "calendar": args.calendar_json or "bundled",
+            "clean_units": len(a_stats), "calendar": args.calendar_json or "bundled",
+            "dedup_dropped_reports_count": len(dropped),
             "peak_mb": peak_mb}
     summary = {"meta": meta, "A1": a1, "A2": a2, "A3": a3, "A4": a4,
-               "B1": b1, "B2": b2, "B3": b3, "all_history_side_reading": all_hist}
+               "B1": b1, "B2": b2, "B3": b3, "all_history_side_reading": all_hist,
+               "dedup_dropped_reports": dropped}
 
     if args.csv_dir:
         outdir = Path(args.csv_dir)
@@ -1063,10 +1100,13 @@ def main():
         with (outdir / "units.csv").open("w", newline="", encoding="utf-8") as f:
             cols = ["report_id", "symbol", "trade_date", "cohort", "report_status",
                     "analysis_status", "decision", "direction", "qualified_clean", "failed"]
-            w = csv.DictWriter(f, fieldnames=cols)
+            kept_col = "dedup_kept_report_id"
+            w = csv.DictWriter(f, fieldnames=[*cols, kept_col])
             w.writeheader()
             for r in unit_rows:
-                w.writerow({c: r[c] for c in cols})
+                fields = {c: r[c] for c in cols}
+                fields[kept_col] = dropped.get(r["report_id"], "")
+                w.writerow(fields)
 
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, indent=2, default=str))
