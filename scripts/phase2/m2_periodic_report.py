@@ -2,7 +2,7 @@
 """DAV-1680 — M2 deterministic daily / monthly reports over the P4 ledger.
 
 计划 v1.0 §5 M2「确定性日报、月报：成绩全部由脚本从账本计算」的实现。
-报告是 (账本, 标签文件, 基准行情文件, 交易日历, 代码版本) 的纯函数：
+报告是 (账本, 标签文件, 基准行情文件, 股票日线缓存, 交易日历, 代码版本) 的纯函数：
 同一输入两次运行逐字节相同（日历经 --calendar 显式注入，不触网）。
 
 输入（全部为文件，纯读取，不写生产库、不触网）：
@@ -14,6 +14,8 @@
                 不回落其他字段）。文件不存在按空标签集处理。
   --benchmarks  可选基准 OHLC JSONL {symbol,date,open,close}。T+1 开盘缺
                 失记缺失，绝不以收盘顶替（D-072 窗口口径）。
+  --stock-bars-dir  可选 M2-A 逐日日线缓存目录，用于 D-083 组合和改口诊断。
+  --adj-factor-dir  P2 按股票分片的复权因子目录，默认查找日线目录的同级 adj_factor。
   --calendar    交易日历文件（一行一个日期，YYYYMMDD 或 YYYY-MM-DD）。
                 必须给出：没有日历就无法判定「已到期」「日/月锚点」，
                 此时 fail-close（绝不退化成自然日口径）。
@@ -53,9 +55,12 @@ import argparse
 import bisect
 import hashlib
 import json
+import logging
 import math
 import sys
-from collections import Counter
+from collections import Counter, defaultdict
+from collections.abc import Callable
+from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
@@ -67,6 +72,36 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import daily_snapshot_ledger as dsl  # noqa: E402
 import pit_reattest  # noqa: E402
+from tradingagents.eval.shadow_portfolio import (  # noqa: E402
+    MAIN_HOLDING_DAYS,
+    MAIN_HOLDING_MODE,
+    MAIN_HORIZON,
+    MAIN_INDEX_BENCHMARK,
+    MAIN_INITIAL_CASH,
+    MAIN_POOL_BENCHMARK,
+    MAIN_STRATEGY,
+    AdjustmentFactors,
+    Intent,
+    PortfolioResult,
+    SignalIntent,
+    adjustment_factor_at,
+    ledger_final_action,
+    risk_rules_v1,
+    run_shadow_portfolio,
+    select_daily_completed_records,
+    strategy_risk_adjusted_intent,
+)
+from tradingagents.eval.trade_execution import (  # noqa: E402
+    DailyBar,
+    DailyBarsSource,
+    ExecutionEngine,
+    OrderSide,
+    bar_has_valid_close,
+    bar_is_suspended,
+    next_trading_day,
+)
+
+logger = logging.getLogger(__name__)
 
 PIPELINE_VERSION = "m2_periodic_report.v1"
 # Fixed P4 account (controller order 2026-10-09): single-sourced with the
@@ -77,7 +112,7 @@ DEFAULT_LEDGER = REPO_ROOT / "work" / "phase2-ledger" / "forward_ledger.jsonl"
 DEFAULT_LABELS = REPO_ROOT / "work" / "phase2-labels" / "labels_t40.jsonl"
 DEFAULT_OUT_DIR = REPO_ROOT / "work" / "m2_report"
 DEFAULT_BENCH_FILE = REPO_ROOT / "work" / "phase2-weekly" / "index_closes.jsonl"
-DEFAULT_BENCH_SYMBOLS = ("000300.SH",)
+DEFAULT_BENCH_SYMBOLS = (MAIN_INDEX_BENCHMARK,)
 DEFAULT_LABEL_FIELD = "hs300_excess_pct"
 DEFAULT_MIN_CROSS_N = 10          # DAV-1573 冻结口径②：单日最少 10 只
 DEFAULT_MIN_TOTAL_N = 40          # 临时充分性门槛（P1 冻结前）
@@ -88,6 +123,8 @@ OUTCOME_OFFSET = dsl.OUTCOME_OFFSET_TRADING_DAYS   # T+40
 FORMAL_KEEP = (("timing_class", "F0"), ("input_pit_status", "VERIFIED"))
 
 _BUCKET_ORDER = ("看多", "看空", "中性", "无结论")
+_OPPOSITE = {"BUY": "SELL", "SELL": "BUY"}
+StockBars = Callable[[str, str], DailyBar | None]
 
 
 # ---------------------------------------------------------------------------
@@ -396,7 +433,7 @@ def _enrich(records: list[dict[str, Any]],
         e["_formal"] = bool(
             e["_matured"]
             and r.get("timing_class") == "F0"
-            and e["input_pit_status"] == "VERIFIED"
+            and e.get("input_pit_status") == "VERIFIED"
             and not r.get("backfilled"))
         e["_ver"] = _version_key(r)
         e["_risk"] = _risk_bucket(r.get("risk_status_top"))
@@ -443,6 +480,322 @@ def _input_digest(records: list[dict[str, Any]],
 
 
 # ---------------------------------------------------------------------------
+# D-083 组合与改口诊断
+
+
+def _d083_records(records: Sequence[dict[str, Any]], trade_dates: list[date],
+                  as_of: date) -> list[Mapping[str, Any]]:
+    tradable_dates = {d for d in trade_dates if d <= as_of}
+    # The T+1 decision can only use reports available before that open.
+    timely = [
+        dict(r, signal_date=r["_sig_s"]) for r in records
+        if r["_sig"] in tradable_dates and r.get("status") == "completed"
+        and r.get("timing_class") == "F0" and not r.get("backfilled")
+    ]
+    # Apply PIT after R1 so a later verified retry cannot replace the first report.
+    return [r for r in select_daily_completed_records(timely)
+            if r.get("input_pit_status") == "VERIFIED"]
+
+
+def _reversal_windows(
+        records: Sequence[Mapping[str, Any]], expiry_dates: set[date],
+) -> tuple[dict[tuple[str, str, str, str], list[str]],
+           dict[tuple[str, str, str], list[tuple[str, str | None]]]]:
+    actions: dict[tuple[str, str], list[str]] = defaultdict(list)
+    due: dict[tuple[str, str], str] = {}
+    for r in records:
+        action = ledger_final_action(r, MAIN_HORIZON)
+        if action in _OPPOSITE:
+            symbol, day = r["symbol"], r["signal_date"]
+            actions[symbol, action].append(day)
+            if r["_matured"] and r["_outcome_day"] in expiry_dates:
+                due[symbol, day] = r["_outcome_day"].isoformat()
+    for days in actions.values():
+        days.sort()
+
+    changed: dict[tuple[str, str, str, str], list[str]] = defaultdict(list)
+    cohorts: dict[tuple[str, str, str], list[tuple[str, str | None]]] = defaultdict(list)
+    for (symbol, action), days in actions.items():
+        opposites = actions.get((symbol, _OPPOSITE[action]), ())
+        for day in days:
+            end = due.get((symbol, day))
+            if end is None:
+                continue
+            next_pos = bisect.bisect_right(opposites, day)
+            flip = None
+            if next_pos < len(opposites) and opposites[next_pos] < end:
+                flip = opposites[next_pos]
+                changed[day, action, end, flip].append(symbol)
+            cohorts[day, action, end].append((symbol, flip))
+    return changed, cohorts
+
+
+def _valid_price(value: float | None) -> bool:
+    return value is not None and math.isfinite(value) and value > 0
+
+
+class _AdjustmentFactorSource:
+    """Read P2 daily factors by symbol and date."""
+
+    def __init__(self, directory: Path):
+        self.directory = directory
+        self.series: dict[str, dict[str, float | None]] = {}
+
+    def get_factor(self, symbol: str, day: str) -> float | None:
+        if symbol not in self.series:
+            self.series[symbol] = self._load(symbol)
+        # A hole on an ex-rights date must not carry a pre-event factor forward.
+        return self.series[symbol].get(day)
+
+    def _load(self, symbol: str) -> dict[str, float | None]:
+        if Path(symbol).name != symbol:
+            return {}
+        path = self.directory / f"{symbol}.pkl"
+        if not path.is_file():
+            return {}
+
+        import pandas as pd
+
+        frame = pd.read_pickle(path)
+        if not {"trade_date", "adj_factor"}.issubset(frame.columns):
+            logger.warning("D-083: missing adjustment factor columns in %s", path.name)
+            return {}
+        by_day = {}
+        for day, factor in frame[["trade_date", "adj_factor"]].itertuples(index=False, name=None):
+            if (parsed := _parse_d(day)) is not None:
+                by_day[parsed.isoformat()] = DailyBar._f(factor)
+        return by_day
+
+
+def _window_excess(
+        symbol: str, entry: str | None, end: str, get_stock_bar: StockBars | None,
+        get_adjustment_factor: AdjustmentFactors | None,
+        index: Mapping[str, Mapping[str, float]],
+) -> float | None:
+    if entry is None or get_stock_bar is None or get_adjustment_factor is None:
+        return None
+    index_open = index.get(entry, {}).get("open")
+    index_close = index.get(end, {}).get("close")
+    if not (_valid_price(index_open) and _valid_price(index_close)):
+        return None
+    stock_entry = get_stock_bar(symbol, entry)
+    if (stock_entry is None or not _valid_price(stock_entry.open)
+            or bar_is_suspended(stock_entry)):
+        return None
+    stock_end = get_stock_bar(symbol, end)
+    if not bar_has_valid_close(stock_end) or not _valid_price(stock_end.close):
+        return None
+    entry_factor = adjustment_factor_at(get_adjustment_factor, symbol, entry)
+    exit_factor = adjustment_factor_at(get_adjustment_factor, symbol, end)
+    if entry_factor is None or exit_factor is None:
+        return None
+    return 100 * ((stock_end.close * exit_factor) / (stock_entry.open * entry_factor)
+                  - index_close / index_open)
+
+
+def _reversal_report(
+        records: Sequence[Mapping[str, Any]], expiry_dates: set[date],
+        calendar: list[str],
+        get_stock_bar: StockBars | None, index: Mapping[str, Mapping[str, float]],
+        get_adjustment_factor: AdjustmentFactors | None = None,
+) -> list[str]:
+    changed, cohorts = _reversal_windows(records, expiry_dates)
+    by_action = {action: [] for action in _OPPOSITE}
+    for (day, action, end, start), symbols in sorted(changed.items()):
+        entry = next_trading_day(calendar, start, 1)
+        controls = [symbol for symbol, flip in cohorts[day, action, end]
+                    if flip is None or flip > start]
+        event_excess = [
+            excess for symbol in symbols
+            if (excess := _window_excess(
+                symbol, entry, end, get_stock_bar, get_adjustment_factor, index)) is not None
+        ]
+        control_excess = [
+            excess for symbol in controls
+            if (excess := _window_excess(
+                symbol, entry, end, get_stock_bar, get_adjustment_factor, index)) is not None
+        ]
+        by_action[action].append((len(symbols), len(controls), event_excess, control_excess))
+
+    rows = []
+    for action, windows in by_action.items():
+        comparable = [w for w in windows if w[2] and w[3]]
+        pairs = [(value, sum(w[3]) / len(w[3])) for w in comparable for value in w[2]]
+        n_events = sum(w[0] for w in windows)
+        n_controls = sum(w[1] for w in windows)
+        n_controls_used = sum(len(w[3]) for w in comparable)
+        rows.append((f"{action}→{_OPPOSITE[action]}", n_events, n_controls,
+                     len(pairs), n_controls_used,
+                     _fmt(_mean([e for e, _ in pairs])),
+                     _fmt(_mean([c for _, c in pairs])),
+                     _fmt(_mean([e - c for e, c in pairs]))))
+    return [
+        "仅观察。F0、非回填的已完成分析按同股同日取最早一份，再要求 PIT 为 VERIFIED。"
+        "以原预测到期日归入本报告窗口，首次相反动作须早于原到期日。"
+        "每个改口日的风险集对照为同信号日、同原动作且截至该信号日仍未改口的预测。"
+        "两组均从改口后的下一交易日开盘计至原到期日收盘。按 P2 口径用各日期的因子"
+        "复权个股价格，再减同窗沪深300收益。缺价或缺因子的样本不入均值。"
+        "对照样本数按窗口计，同一预测可用于多个改口日。均值以有效改口样本等权。",
+        "",
+        _md_table(("改口方向", "改口候选 n", "对照候选 n", "有效改口 n", "有效对照 n",
+                   "改口超额 %", "风险集超额 %", "差值（百分点）"), rows),
+    ]
+
+
+def _pool_intent(record: Mapping[str, Any]) -> SignalIntent:
+    return SignalIntent(record, record["symbol"], record["signal_date"], Intent.BUY,
+                        ignore_signal_risk=True, reason=MAIN_POOL_BENCHMARK)
+
+
+class _ReportExecutionEngine(ExecutionEngine):
+    def _classify_day(
+            self, symbol: str, iso_date: str, side: OrderSide,
+    ) -> tuple[str, DailyBar | None]:
+        bar = self.get_bar(symbol, iso_date)
+        if bar is None:
+            return "suspended_or_missing", None
+        fill_price = bar.open if side == OrderSide.BUY else bar.close
+        if not _valid_price(fill_price):
+            return "suspended_or_missing", bar
+        return super()._classify_day(symbol, iso_date, side)
+
+
+def _stock_portfolios(
+        records: Sequence[Mapping[str, Any]], calendar: list[str],
+        get_stock_bar: StockBars, get_adjustment_factor: AdjustmentFactors,
+) -> tuple[PortfolioResult, PortfolioResult, PortfolioResult]:
+    def get_execution_bar(symbol: str, day: str) -> DailyBar | None:
+        bar = get_stock_bar(symbol, day)
+        if bar is None:
+            return bar
+        # A partial OHLC bar can price a fill without proving a one-word lock.
+        if not _valid_price(bar.open):
+            return replace(bar, open=None, high=None)
+        if not _valid_price(bar.low):
+            return replace(bar, high=None)
+        return bar
+
+    engine = _ReportExecutionEngine(calendar, get_execution_bar)
+    settings = dict(engine=engine, rules=risk_rules_v1(), horizon=MAIN_HORIZON,
+                    initial_cash=MAIN_INITIAL_CASH, get_bar=get_stock_bar,
+                    get_adjustment_factor=get_adjustment_factor)
+    main = run_shadow_portfolio(records, strategy_risk_adjusted_intent,
+                                strategy_name=MAIN_STRATEGY,
+                                holding_mode=MAIN_HOLDING_MODE, **settings)
+    pool = run_shadow_portfolio(records, _pool_intent, strategy_name=MAIN_POOL_BENCHMARK,
+                                holding_mode=MAIN_HOLDING_MODE, **settings)
+    latest = run_shadow_portfolio(records, strategy_risk_adjusted_intent,
+                                  strategy_name=MAIN_STRATEGY,
+                                  exit_after_trading_days=MAIN_HOLDING_DAYS, **settings)
+    return main, pool, latest
+
+
+def _index_benchmarks(
+        calendar: list[str], index: Mapping[str, Mapping[str, float]],
+) -> tuple[float | None, float | None]:
+    if len(calendar) < 2:
+        return None, None
+    first_open = index.get(calendar[1], {}).get("open")
+    last_close = index.get(calendar[-1], {}).get("close")
+    if not (_valid_price(first_open) and _valid_price(last_close)):
+        return None, None
+    full_return = last_close / first_open - 1
+    # Each slot rolls only its own proceeds after expiry. Open slots are marked
+    # at the report close. Index units are fractional, without trading costs.
+    slots = [1 / MAIN_HOLDING_DAYS] * MAIN_HOLDING_DAYS
+    for pos, entry in enumerate(calendar[1:]):
+        expiry = calendar[min(pos + MAIN_HOLDING_DAYS, len(calendar) - 1)]
+        price_open = index.get(entry, {}).get("open")
+        price_close = index.get(expiry, {}).get("close")
+        if not (_valid_price(price_open) and _valid_price(price_close)):
+            return None, full_return
+        slots[pos % MAIN_HOLDING_DAYS] *= price_close / price_open
+    return math.fsum(slots) - 1, full_return
+
+
+def _fmt_return(value: float | None) -> str:
+    return _fmt(100 * value if value is not None else None)
+
+
+def _portfolio_row(label: str, result: PortfolioResult | None) -> tuple[str, str, int | str, int | str]:
+    if result is None:
+        return label, "—", "—", "—"
+    return (label, _fmt_return(result.summary["total_return"]), result.n_filled_buys,
+            result.summary["missing_adjustment_fills"])
+
+
+def _portfolio_report(
+        records: Sequence[Mapping[str, Any]], calendar: list[str], mark_dates: set[date],
+        get_stock_bar: StockBars | None, index: Mapping[str, Mapping[str, float]],
+        get_adjustment_factor: AdjustmentFactors | None,
+) -> list[str]:
+    start = min(r["signal_date"] for r in records)
+    calendar = calendar[bisect.bisect_left(calendar, start):]
+    main = pool = latest = None
+    if get_stock_bar is not None and get_adjustment_factor is not None:
+        main, pool, latest = _stock_portfolios(records, calendar, get_stock_bar, get_adjustment_factor)
+    tranche_return, full_return = _index_benchmarks(calendar, index)
+    rows = [
+        _portfolio_row(f"S2 × 分批持有 × T+{MAIN_HOLDING_DAYS}", main),
+        ("沪深300（同分批节奏）", _fmt_return(tranche_return), "—", "—"),
+        _portfolio_row("当日被分析股票池（同规则等额分批）", pool),
+        _portfolio_row("S2 × 跟最新信号（对照）", latest),
+        ("沪深300（同窗满仓参考）", _fmt_return(full_return), "—", "—"),
+    ]
+    mark_days = {d.isoformat() for d in mark_dates}
+    concentration = [
+        (v["date"], v["n_symbols"], v["largest_symbol"] or "—", _fmt(v["largest_weight"]),
+         _fmt(v["stock_weight"]), _fmt(v["hhi"]))
+        for v in (main.summary["daily_concentration"] if main is not None else ())
+        if v["date"] in mark_days
+    ]
+    return [
+        f"模拟起始资金 ¥{MAIN_INITIAL_CASH:,.0f}。主组合与股票池均从 F0、非回填的"
+        f"已完成分析中按同股同日取最早一份，再要求 PIT 为 VERIFIED。累计窗口 {start} 至 "
+        f"{calendar[-1]}。",
+        "股票用原始行情判成交资格与股数，持仓用当日 P2 复权因子估值及结算。"
+        "缺少日线或复权缓存时，股票组合与集中度不可用。委托缺因子时累计收益记为缺失。",
+        f"沪深300按 {MAIN_HOLDING_DAYS} 份等额起始资金轮转，每个交易日对应一份，"
+        "T+1 开盘投入，到期收盘结算，未到期按窗口末收盘估值。每份复用自己的回款，指数不计交易成本。"
+        "满仓参考从首个 T+1 开盘持有到窗口末收盘，建仓爬坡期与分批基准的仓位不同。",
+        "",
+        _md_table(("组合／基准", "累计收益 %", "买入成交笔数", "缺因子委托数"), rows),
+        "",
+        "每日集中度使用收盘总权益（含现金）作为权重分母。同股跨批合并后计算。",
+        "",
+        _md_table(("交易日", "持股数", "最大权重股票", "最大权重", "股票权重合计",
+                   "HHI（股票权重平方和）"), concentration)
+        if concentration else "（本窗口无可列示的集中度日期）",
+    ]
+
+
+def _d083_sections(
+        records: Sequence[dict[str, Any]], trade_dates: list[date], as_of: date,
+        expiry_dates: set[date], mark_dates: set[date], get_stock_bar: StockBars | None,
+        bench_bars: Mapping[str, Mapping[str, Mapping[str, float]]],
+        get_adjustment_factor: AdjustmentFactors | None = None,
+) -> list[str]:
+    reversal_heading = "## D-083 改口诊断"
+    portfolio_heading = "## D-083 主组合、双基准与每日集中度"
+    eligible = _d083_records(records, trade_dates, as_of)
+    if not eligible:
+        message = "截至报告日无合格样本（F0、非回填，同股同日首份已完成分析须为 PIT VERIFIED）"
+        logger.warning("D-083 %s: %s", as_of, message)
+        return [reversal_heading, "", message, "", portfolio_heading, "", message, ""]
+
+    index = bench_bars.get(MAIN_INDEX_BENCHMARK, {})
+    calendar = [d.isoformat() for d in trade_dates if d <= as_of]
+    return [
+        reversal_heading, "",
+        *_reversal_report(eligible, expiry_dates, calendar, get_stock_bar, index,
+                          get_adjustment_factor), "",
+        portfolio_heading, "",
+        *_portfolio_report(eligible, calendar, mark_dates, get_stock_bar, index,
+                           get_adjustment_factor), "",
+    ]
+
+
+# ---------------------------------------------------------------------------
 # 报告体
 
 
@@ -475,7 +828,9 @@ def build_daily(records: list[dict[str, Any]], *,
                 digest: str,
                 excluded_user_n: int = 0,
                 user_id: str = DEFAULT_USER_ID,
-                reattest_index: Optional[Mapping[str, dict]] = None) -> str:
+                reattest_index: Optional[Mapping[str, dict]] = None,
+                get_stock_bar: StockBars | None = None,
+                get_adjustment_factor: AdjustmentFactors | None = None) -> str:
     """日报：封存/到期于上一交易日窗口的信号。"""
     env = _enrich(records, trade_dates, as_of, reattest_index)
     cohort = [r for r in env
@@ -587,11 +942,12 @@ def build_daily(records: list[dict[str, Any]], *,
     else:
         out.append("（无样本）")
     out.append("")
+    out.extend(_d083_sections(env, trade_dates, as_of, period_dates, {anchor},
+                              get_stock_bar, bench_bars, get_adjustment_factor))
     out.append("## D5. 说明")
     out.append("")
     out.append("- 只读账本与文件输入；同输入重跑逐字节一致（含日历注入）。")
-    out.append("- 本报告不含组合净值（M2-B 影子组合为独立层）；"
-                   "不做推断（NW-HAC 归 M1 评估脚本/月报区）。")
+    out.append("- 推断（NW-HAC）归 M1 评估脚本/月报区。")
     out.append("")
     return "\n".join(out)
 
@@ -607,7 +963,9 @@ def build_monthly(records: list[dict[str, Any]], *,
                   digest: str,
                   excluded_user_n: int = 0,
                   user_id: str = DEFAULT_USER_ID,
-                  reattest_index: Optional[Mapping[str, dict]] = None) -> str:
+                  reattest_index: Optional[Mapping[str, dict]] = None,
+                  get_stock_bar: StockBars | None = None,
+                  get_adjustment_factor: AdjustmentFactors | None = None) -> str:
     """月报：信号日落入该自然月（交易日历口径）的全部封存记录。"""
     env = _enrich(records, trade_dates, as_of, reattest_index)
     cohort = [r for r in env
@@ -779,11 +1137,13 @@ def build_monthly(records: list[dict[str, Any]], *,
     else:
         out.append("（无样本）")
     out.append("")
+    out.extend(_d083_sections(env, trade_dates, as_of, period_dates, period_dates,
+                              get_stock_bar, bench_bars, get_adjustment_factor))
     out.append("## M7. 说明")
     out.append("")
     out.append("- 推断（NW-HAC 60/120、A–D 分档）归 M1 评估脚本，本报告只出"
                    "账本确定性描述统计，不越权下结论。")
-    out.append("- 同输入两次运行逐字节相同；输入 digest 见文件头注释。")
+    out.append("- 同输入两次运行逐字节相同；账本、标签和指数数据的 digest 见文件头注释。")
     out.append("")
     return "\n".join(out)
 
@@ -847,6 +1207,24 @@ def cmd_run(args: argparse.Namespace) -> int:
     labels = load_labels(Path(args.labels)) if args.labels else {}
     bench_bars = (load_benchmark_bars(Path(args.benchmarks))
                   if args.benchmarks else {})
+    stock_bars_dir = getattr(args, "stock_bars_dir", None)
+    adj_factor_dir = getattr(args, "adj_factor_dir", None)
+    get_stock_bar = None
+    get_adjustment_factor = None
+    if stock_bars_dir:
+        path = Path(stock_bars_dir)
+        if not path.is_dir():
+            print(f"FAILED: stock bars directory not found: {path}", file=sys.stderr)
+            return 4
+        get_stock_bar = DailyBarsSource(path).get_bar
+        factor_path = Path(adj_factor_dir) if adj_factor_dir else path.parent / "adj_factor"
+        if factor_path.is_dir():
+            get_adjustment_factor = _AdjustmentFactorSource(factor_path).get_factor
+        elif adj_factor_dir:
+            print(f"FAILED: adjustment factor directory not found: {factor_path}", file=sys.stderr)
+            return 4
+        else:
+            logger.warning("D-083: missing adjustment factor cache %s", factor_path)
     digest = _input_digest(records, labels, bench_bars)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -865,7 +1243,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             bench_symbols=args.benchmark_symbols,
             min_cross_n=args.min_cross_n, min_total_n=args.min_total_n,
             digest=digest, excluded_user_n=excluded_user_n,
-            user_id=user_id, reattest_index=reattest_index)
+            user_id=user_id, reattest_index=reattest_index, get_stock_bar=get_stock_bar,
+            get_adjustment_factor=get_adjustment_factor)
         p = Path(args.daily_out) if args.daily_out else (
             out_dir / f"m2_daily_{anchor.isoformat()}.md")
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -886,7 +1265,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             bench_symbols=args.benchmark_symbols,
             min_cross_n=args.min_cross_n, min_total_n=args.min_total_n,
             digest=digest, excluded_user_n=excluded_user_n,
-            user_id=user_id, reattest_index=reattest_index)
+            user_id=user_id, reattest_index=reattest_index, get_stock_bar=get_stock_bar,
+            get_adjustment_factor=get_adjustment_factor)
         p = Path(args.monthly_out) if args.monthly_out else (
             out_dir / f"m2_monthly_{mon}.md")
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -915,6 +1295,10 @@ def main() -> int:
                         "不存在则基准列记缺失")
     p.add_argument("--benchmark-symbols", nargs="+",
                    default=list(DEFAULT_BENCH_SYMBOLS))
+    p.add_argument("--stock-bars-dir", default=None,
+                   help="可选 M2-A 逐日行情 pkl 目录，用于 D-083 组合与改口诊断")
+    p.add_argument("--adj-factor-dir", default=None,
+                   help="P2 按股票分片的 adj_factor pkl 目录，默认取日线缓存的同级 adj_factor")
     p.add_argument("--calendar", required=True,
                    help="交易日历文件（一行一个 YYYYMMDD/YYYY-MM-DD）；"
                         "必选——无日历则到期/锚点无从判定，fail-close")

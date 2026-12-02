@@ -403,3 +403,297 @@ def test_monthly_report_counts_user_exclusion(tmp_path):
     body = (tmp_path / "out" / "m2_monthly_2026-10.md").read_text()
     assert "本月封存信号：**1**" in body
     assert "排除 **1** 条（非固定账户）" in body
+
+
+def _action_record(rid, symbol, day, action, **kwargs):
+    record = _rec(rid, day, **kwargs)["record"]
+    record["symbol"] = symbol
+    record["horizons"]["medium"]["trade_action"] = action
+    return record
+
+
+def test_d083_shares_verified_r1_records_and_window():
+    dates = [date.fromisoformat(d) for d in CAL]
+    signal, as_of = CAL[2], dates[43]
+    records = [
+        _action_record("early-failed", "600000.SH", CAL[0], "BUY", pit="FAILED"),
+        _action_record("early-unverified", "000333.SZ", CAL[1], "BUY", pit="UNVERIFIED"),
+        _action_record("verified", "600519.SH", signal, "BUY"),
+        _action_record("first-failed", "000001.SZ", signal, "BUY", pit="FAILED"),
+        _action_record("backfilled", "000002.SZ", signal, "BUY", backfilled=True),
+        _action_record("failed-flip", "600519.SH", CAL[5], "SELL", pit="FAILED"),
+    ]
+    retry = _action_record("verified-retry", "000001.SZ", signal, "BUY")
+    retry["created_at"] = f"{signal}T16:00:00"
+    records.append(retry)
+    no_pit = _action_record("old-ledger", "000002.SZ", CAL[1], "BUY")
+    del no_pit["input_pit_status"]
+    records.append(no_pit)
+    enriched = m2._enrich(records, dates, as_of)
+    index = {day: {"open": 100, "close": 110} for day in CAL[3:44]}
+    index[CAL[1]] = {"open": 50}
+
+    def get_bar(symbol, day):
+        return m2.DailyBar(day, 10, 10.1, 9.9, 10, 10, 1000)
+
+    body = "\n".join(m2._d083_sections(
+        enriched, dates, as_of, {dates[42]}, {as_of}, get_bar, {"000300.SH": index},
+        lambda *_: 1.0,
+    ))
+
+    assert f"累计窗口 {signal} 至 {as_of}" in body
+    assert "| 沪深300（同窗满仓参考） | 10.0000 | — | — |" in body
+    assert "| 沪深300（同分批节奏） | 10.2750 | — | — |" in body
+    pool = next(line for line in body.splitlines() if line.startswith("| 当日被分析股票池"))
+    main = next(line for line in body.splitlines() if line.startswith("| S2 × 分批持有"))
+    assert pool.endswith("| 1 | 0 |")
+    assert pool.split("|")[2:] == main.split("|")[2:]
+    assert "| BUY→SELL | 0 | 0 | 0 | 0 | — | — | — |" in body
+
+
+@pytest.mark.parametrize("with_stock_bars", [True, False])
+def test_d083_warns_and_renders_empty_state_without_verified_r1(caplog, with_stock_bars):
+    dates = [date.fromisoformat(d) for d in CAL]
+    as_of = dates[2]
+    records = [
+        _action_record("failed", "600519.SH", CAL[0], "BUY", pit="FAILED"),
+        _action_record("unverified", "000001.SZ", CAL[1], "BUY", pit="UNVERIFIED"),
+    ]
+
+    def unexpected_bar(symbol, day):
+        pytest.fail("No eligible records should query the stock bar cache")
+
+    body = "\n".join(m2._d083_sections(
+        m2._enrich(records, dates, as_of), dates, as_of, {as_of}, {as_of},
+        unexpected_bar if with_stock_bars else None, {},
+    ))
+
+    assert "无合格样本" in body
+    assert "F0" in body and "VERIFIED" in body
+    assert "累计窗口" not in body
+    assert "0.0000" not in body
+    assert any("D-083" in message and "VERIFIED" in message for message in caplog.messages)
+
+
+@pytest.mark.parametrize(
+    ("stock_open", "index_open", "missing_factor_day", "expected"),
+    [
+        (125, 120, None, "| BUY→SELL | 1 | 1 | 1 | 1 | 0.0000 | -10.0000 | 10.0000 |"),
+        (None, 120, None, "| BUY→SELL | 1 | 1 | 0 | 0 | — | — | — |"),
+        (0, 120, None, "| BUY→SELL | 1 | 1 | 0 | 0 | — | — | — |"),
+        (125, None, None, "| BUY→SELL | 1 | 1 | 0 | 0 | — | — | — |"),
+        (125, 120, CAL[8], "| BUY→SELL | 1 | 1 | 0 | 0 | — | — | — |"),
+        (125, 120, CAL[40], "| BUY→SELL | 1 | 1 | 0 | 0 | — | — | — |"),
+    ],
+)
+def test_d083_reversal_uses_next_trading_open_without_close_fallback(
+        stock_open, index_open, missing_factor_day, expected):
+    origin, flip, entry, expiry = (CAL[i] for i in (0, 7, 8, 40))
+    stock, control = "600519.SH", "000001.SZ"
+    records = [
+        _action_record("buy", stock, origin, "BUY"),
+        _action_record("control", control, origin, "BUY"),
+        _action_record("flip", stock, flip, "SELL"),
+    ]
+    dates = [date.fromisoformat(d) for d in CAL]
+    as_of = dates[41]
+    index = {flip: {"close": 100}, entry: {"open": index_open}, expiry: {"close": 132}}
+
+    def get_bar(symbol, day):
+        if day == flip:
+            return m2.DailyBar(day, None, None, None, 100, None, 1000)
+        if day == entry:
+            return m2.DailyBar(day, stock_open if symbol == stock else 100,
+                               None, None, 110, None, 1000)
+        if day == expiry:
+            return m2.DailyBar(day, None, None, None,
+                               68.75 if symbol == stock else 100, None, 1000)
+        return None
+
+    def get_factor(symbol, day):
+        if symbol == stock and day == missing_factor_day:
+            return None
+        return 2.0 if symbol == stock and day == expiry else 1.0
+
+    body = "\n".join(m2._d083_sections(
+        m2._enrich(records, dates, as_of), dates, as_of, {dates[40]}, {as_of},
+        get_bar, {"000300.SH": index}, get_factor,
+    ))
+
+    assert expected in body
+    assert "缺价或缺因子" in body
+
+
+def test_d083_reversal_pairs_each_action_with_same_original_window():
+    origin, first_flip, second_flip, expiry = (CAL[i] for i in (0, 5, 6, 40))
+    first_entry, second_entry = CAL[6], CAL[7]
+    records = [
+        _action_record("buy", "600519.SH", origin, "BUY"),
+        _action_record("sell", "600000.SH", origin, "SELL"),
+        _action_record("buy-control", "000001.SZ", origin, "BUY"),
+        _action_record("sell-control", "000333.SZ", origin, "SELL"),
+        _action_record("neutral", "600519.SH", CAL[2], "HOLD"),
+        _action_record("buy-to-sell", "600519.SH", first_flip, "SELL"),
+        _action_record("sell-to-buy", "600000.SH", second_flip, "BUY"),
+        _action_record("late-control", "000001.SZ", expiry, "SELL"),
+        _action_record("unmatched", "000002.SZ", CAL[1], "BUY"),
+    ]
+    duplicate = _action_record("later", "600519.SH", first_flip, "BUY")
+    duplicate["created_at"] = f"{first_flip} 19:00:00"
+    records.insert(0, duplicate)
+    dates = [date.fromisoformat(d) for d in CAL]
+    as_of = dates[41]
+    selected = m2._d083_records(m2._enrich(records, dates, as_of), dates, as_of)
+    index = {first_entry: {"open": 100}, second_entry: {"open": 110},
+             expiry: {"close": 110}}
+    prices = {
+        ("600519.SH", first_entry): 100, ("600519.SH", expiry): 105,
+        ("000001.SZ", first_entry): 100, ("000001.SZ", expiry): 120,
+        ("600000.SH", second_entry): 100, ("600000.SH", expiry): 110,
+        ("000333.SZ", second_entry): 100, ("000333.SZ", expiry): 105,
+    }
+
+    def get_bar(symbol, day):
+        close = prices.get((symbol, day))
+        return m2.DailyBar(day, close, None, None, close, None, 1000)
+
+    sections = m2._reversal_report(selected, {dates[40]}, CAL, get_bar, index, lambda *_: 1.0)
+    assert "| BUY→SELL | 1 | 1 | 1 | 1 | -5.0000 | 10.0000 | -15.0000 |" in sections[-1]
+    assert "| SELL→BUY | 1 | 1 | 1 | 1 | 10.0000 | 5.0000 | 5.0000 |" in sections[-1]
+    missing = m2._reversal_report(selected, {dates[40]}, CAL, get_bar, {})
+    assert "| BUY→SELL | 1 | 1 | 0 | 0 | — | — | — |" in missing[-1]
+
+
+def test_d083_risk_set_includes_later_flips_but_excludes_current_and_prior_flips():
+    dates = [date.fromisoformat(d) for d in CAL]
+    records = [_action_record(symbol, symbol, CAL[0], "BUY") for symbol in ("A", "B", "C", "D")]
+    records += [
+        _action_record("a-flip", "A", CAL[5], "SELL"),
+        _action_record("b-flip", "B", CAL[5], "SELL"),
+        _action_record("c-flip", "C", CAL[6], "SELL"),
+    ]
+    as_of = dates[41]
+    selected = m2._d083_records(m2._enrich(records, dates, as_of), dates, as_of)
+    index = {CAL[6]: {"open": 100}, CAL[7]: {"open": 100}, CAL[40]: {"close": 100}}
+
+    def get_bar(symbol, day):
+        return m2.DailyBar(day, 100, 100, 100, 100, 100, 1000)
+
+    sections = m2._reversal_report(selected, {dates[40]}, CAL, get_bar, index, lambda *_: 1.0)
+
+    # C and D are controls on the first flip date. Only D is a control on the second.
+    assert "| BUY→SELL | 3 | 3 | 3 | 3 | 0.0000 | 0.0000 | 0.0000 |" in sections[-1]
+
+
+def test_d083_index_reinvests_only_its_expiring_slot_and_marks_open_batches():
+    calendar = CAL[:42]
+    index = {day: {"open": 100, "close": 100} for day in calendar}
+    index[calendar[40]]["close"] = 110
+    index[calendar[41]] = {"open": 200, "close": 120}
+
+    tranche, full = m2._index_benchmarks(calendar, index)
+
+    assert tranche == pytest.approx((1.1 * 0.6 + 39 * 1.2) / 40 - 1)
+    assert full == pytest.approx(0.20)
+    del index[calendar[10]]["open"]
+    missing, full = m2._index_benchmarks(calendar, index)
+    assert missing is None
+    assert full == pytest.approx(0.20)
+
+
+def test_d083_portfolio_requires_the_price_for_the_fill_side():
+    calendar = CAL[:41]
+    signal, entry, expiry = calendar[0], calendar[1], calendar[40]
+    records = [_action_record("buy", "600519.SH", signal, "BUY")]
+    bars = {
+        entry: m2.DailyBar(entry, 10, 10.1, 9.9, None, 10, 1000),
+        expiry: m2.DailyBar(expiry, None, 10.1, 9.9, 10, 10, 1000),
+    }
+
+    main, _, _ = m2._stock_portfolios(
+        records, calendar, lambda _, day: bars.get(day), lambda *_: 1.0,
+    )
+
+    assert [(e.trade_date, e.side) for e in main.entries] == [(entry, "BUY"), (expiry, "SELL")]
+    assert dict(main.nav_series)[entry] is None
+
+
+def test_d083_adjustment_cache_treats_daily_gaps_as_missing(tmp_path):
+    import pandas as pd
+
+    pd.DataFrame({
+        "trade_date": ["20260930", "20261002", "2026-10-05"],
+        "adj_factor": [1.5, float("nan"), 2.0],
+    }).to_pickle(tmp_path / "600519.SH.pkl")
+    source = m2._AdjustmentFactorSource(tmp_path)
+
+    assert source.get_factor("600519.SH", "2026-09-29") is None
+    assert source.get_factor("600519.SH", "2026-09-30") == 1.5
+    assert source.get_factor("600519.SH", "2026-10-01") is None
+    assert source.get_factor("600519.SH", "2026-10-02") is None
+    assert source.get_factor("600519.SH", "2026-10-05") == 2.0
+    assert source.get_factor("600519.SH", "2026-10-06") is None
+
+
+@pytest.mark.parametrize("factor_location", ["sibling", "explicit", "absent"])
+def test_d083_daily_and_monthly_cli_load_offline_bars_and_render_dual_benchmarks(
+        tmp_path, monkeypatch, factor_location):
+    import pandas as pd
+
+    signal, entry = "2026-09-30", "2026-10-01"
+    records = [
+        _action_record("buy", "600519.SH", signal, "BUY"),
+        _action_record("neutral", "000001.SZ", signal, "HOLD"),
+        _action_record("future", "000333.SZ", "2026-10-02", "BUY"),
+    ]
+    late = _action_record("late", "600519.SH", signal, "SELL", timing="F1")
+    late["created_at"] = f"{signal} 14:00:00"
+    records.append(late)
+    ledger = _ledger_file(tmp_path, records)
+    calendar = _cal_file(tmp_path)
+    bars_dir = tmp_path / "bars"
+    bars_dir.mkdir()
+    pd.DataFrame([
+        {"ts_code": symbol, "trade_date": entry, "open": 10, "high": high,
+         "low": 10, "close": close, "pre_close": 10, "vol": 1000}
+        for symbol, high, close in (("600519.SH", 11, 11), ("000001.SZ", 10, 10))
+    ]).to_pickle(bars_dir / f"{entry}.pkl")
+    factor_args = []
+    if factor_location != "absent":
+        factors = tmp_path / ("adj_factor" if factor_location == "sibling" else "factors")
+        factors.mkdir()
+        for symbol in ("600519.SH", "000001.SZ"):
+            pd.DataFrame({"trade_date": [entry], "adj_factor": [2.0]}).to_pickle(
+                factors / f"{symbol}.pkl")
+        if factor_location == "explicit":
+            factor_args = ["--adj-factor-dir", str(factors)]
+    index = tmp_path / "index.jsonl"
+    index.write_text(json.dumps({"symbol": "000300.SH", "date": entry, "open": 100,
+                                 "close": 105}) + "\n", encoding="utf-8")
+    out = tmp_path / "out"
+    monkeypatch.setattr("sys.argv", [
+        "m2_periodic_report.py", "run", "--ledger", str(ledger),
+        "--calendar", str(calendar), "--stock-bars-dir", str(bars_dir),
+        "--benchmarks", str(index), "--labels", str(tmp_path / "no-labels.jsonl"),
+        "--out-dir", str(out), "--as-of", entry, *factor_args,
+    ])
+    assert m2.main() == 0
+    reports = [
+        out / f"m2_daily_{entry}.md",
+        out / "m2_monthly_2026-10.md",
+    ]
+    for path in reports:
+        body = path.read_text(encoding="utf-8")
+        assert "## D-083 改口诊断" in body
+        assert "| 沪深300（同分批节奏） | 0.1250 | — | — |" in body
+        assert "| 沪深300（同窗满仓参考） | 5.0000 | — | — |" in body
+        if factor_location == "absent":
+            assert "| S2 × 分批持有 × T+40 | — | — | — |" in body
+            continue
+        # V-03a charges 0.00076 on entry. The 250k slot buys 24,900 shares;
+        # the pool spends two 125k budgets and buys 12,400 shares per name.
+        assert "| S2 × 分批持有 × T+40 | 0.2471 | 1 | 0 |" in body
+        assert "| 当日被分析股票池（同规则等额分批） | 0.1221 | 2 | 0 |" in body
+        assert "| S2 × 跟最新信号（对照） |" in body
+        assert f"| {entry} | 1 | 600519.SH | 0.0273 |" in body
+        assert "| 2026-10-02 |" not in body

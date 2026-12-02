@@ -12,8 +12,13 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
+from datetime import date, timedelta
+from functools import partial
+
 import pytest
 from tradingagents.eval.shadow_portfolio import (
+    HoldingMode,
     Intent,
     RiskRules,
     compare_strategies,
@@ -25,6 +30,7 @@ from tradingagents.eval.shadow_portfolio import (
     risk_rules_v1,
     risk_rules_v2,
     run_shadow_portfolio,
+    select_daily_completed_records,
     strategy_direction_intent,
     strategy_high_confidence_intent,
     strategy_risk_adjusted_intent,
@@ -581,3 +587,204 @@ class TestLoadLedger:
         assert len(recs) == 2
         assert recs[0]["symbol"] == "600519.SH"
         assert recs[1]["symbol"] == "000001.SZ"
+
+
+@pytest.mark.parametrize(
+    ("first_time", "second_time"),
+    [
+        ("2026-09-30 15:00:00", None),
+        ("2026-09-30 15:00:00", "!invalid"),
+        ("2026-09-30T15:00:00", "2026-09-30 16:00:00"),
+        ("2026-09-30T22:00:00+08:00", "2026-09-30T15:00:00Z"),
+        ("2026-09-30T15:00:00Z", "2026-09-30T14:00:00-02:00"),
+    ],
+)
+def test_r1_prefers_the_earliest_valid_timestamp(first_time, second_time):
+    first = dict(rec(rid="z", sealed_at=None), created_at=first_time)
+    second = dict(rec(rid="a", sealed_at=None), created_at=second_time)
+
+    assert select_daily_completed_records([second, first]) == [first]
+
+
+def test_r1_uses_sealed_at_fallback_and_report_id_to_break_ties():
+    first = rec(rid="a", sealed_at="2026-09-30T23:00:00+08:00")
+    second = dict(rec(rid="z"), created_at="2026-09-30 15:00:00")
+
+    assert select_daily_completed_records([second, first]) == [first]
+
+
+class TestTrancheHolding:
+    def run_short(self, rows, engine, rules=None):
+        return run_shadow_portfolio(
+            rows, partial(strategy_risk_adjusted_intent, horizon="short"),
+            engine, rules or risk_rules_v1(), horizon="short",
+            holding_mode=HoldingMode.TRANCHE,
+        )
+
+    @pytest.mark.parametrize("first_open", [9, 10])
+    def test_long_roll_cannot_buy_on_expiry_and_sell_the_same_day(self, first_open):
+        engine = flat_engine({day: None for day in CAL[1:first_open]})
+        engine.max_roll_days = 12
+
+        result = self.run_short([rec(signal_date=CAL[0])], engine)
+
+        expected = [(CAL[9], "BUY"), (CAL[10], "SELL")] if first_open == 9 else []
+        assert [(e.trade_date, e.side) for e in result.entries] == expected
+
+    def test_adjusted_tranches_value_and_settle_each_lot_on_its_own_basis(self):
+        split_day = CAL[2]
+        engine = flat_engine({day: mkbar(day, o=5, h=5.1, l=4.9, c=5, pc=5)
+                              for day in CAL[2:]})
+        rows = [rec(signal_date=CAL[0]), rec(signal_date=CAL[2], rid="second")]
+        result = run_shadow_portfolio(
+            rows, strategy_risk_adjusted_intent, engine, risk_rules_v1(),
+            horizon="short", holding_mode="tranche",
+            get_adjustment_factor=lambda _, day: 2.0 if day >= split_day else 1.0,
+        )
+
+        buy_a, buy_b, sell_a, sell_b = result.entries
+        assert [e.price for e in result.entries] == [10, 5, 5, 5]
+        assert [e.trade_date for e in result.entries] == [CAL[1], CAL[3], CAL[10], CAL[12]]
+        assert buy_a.shares % 100 == buy_b.shares % 100 == 0
+        assert sell_a.gross_amount == buy_a.gross_amount
+        assert sell_b.gross_amount == buy_b.gross_amount
+        assert dict(result.nav_series)[split_day] == pytest.approx(
+            dict(result.nav_series)[CAL[1]])
+        assert result.summary["final_nav"] == pytest.approx(
+            result.initial_cash - sum(e.fee for e in result.entries))
+
+    @pytest.mark.parametrize("missing", [CAL[1], CAL[10]])
+    def test_missing_factor_never_settles_a_trade_at_raw_price(self, missing):
+        result = run_shadow_portfolio(
+            [rec(signal_date=CAL[0])], strategy_risk_adjusted_intent, flat_engine(),
+            risk_rules_v1(), horizon="short", holding_mode="tranche",
+            get_adjustment_factor=lambda _, day: None if day == missing else 1.0,
+        )
+
+        assert result.n_filled_buys == (0 if missing == CAL[1] else 1)
+        assert result.n_filled_sells == 0
+        assert result.summary["missing_adjustment_fills"] == 1
+        assert result.summary["total_return"] is None
+        if missing == CAL[10]:
+            assert dict(result.nav_series)[missing] is None
+
+    def test_adjusted_latest_signal_keeps_raw_fill_and_uses_adjusted_settlement(self):
+        split_day = CAL[2]
+        engine = flat_engine({day: mkbar(day, o=5, h=5.1, l=4.9, c=5, pc=5)
+                              for day in CAL[2:]})
+        rows = [rec(signal_date=CAL[0]), rec(signal_date=CAL[3], rid="sell", action="SELL")]
+        result = run_shadow_portfolio(
+            rows, strategy_risk_adjusted_intent, engine, risk_rules_v1(),
+            get_adjustment_factor=lambda _, day: 2.0 if day >= split_day else 1.0,
+        )
+
+        buy, sale = result.entries
+        assert (buy.trade_date, sale.trade_date) == (CAL[1], CAL[4])
+        assert sale.price == 5
+        assert sale.gross_amount == buy.gross_amount
+        assert result.summary["final_nav"] == pytest.approx(
+            result.initial_cash - buy.fee - sale.fee)
+
+    def test_calendar_rotation_and_separate_sales_of_same_stock(self):
+        engine = flat_engine({CAL[10]: mkbar(CAL[10], o=10, c=12)})
+        rows = [
+            rec(signal_date=CAL[0], rid="first"),
+            rec(signal_date=CAL[1], rid="second"),
+            rec(signal_date=CAL[2], action="SELL", rid="bear"),
+            rec(signal_date=CAL[3], action="HOLD", rid="neutral"),
+            rec(symbol=SYM2, signal_date=CAL[10], rid="reuse"),
+        ]
+        result = self.run_short(rows, engine)
+        assert result.initial_cash == 10_000_000
+        assert [(e.trade_date, e.signal_date, e.symbol, e.side) for e in result.entries] == [
+            (CAL[1], CAL[0], SYM, "BUY"),
+            (CAL[2], CAL[1], SYM, "BUY"),
+            (CAL[10], CAL[0], SYM, "SELL"),
+            (CAL[11], CAL[10], SYM2, "BUY"),
+            (CAL[11], CAL[1], SYM, "SELL"),
+        ]
+        first, second, first_exit, reuse, second_exit = result.entries
+        assert first.shares == second.shares == first_exit.shares == second_exit.shares
+        assert reuse.shares > first.shares
+        assert reuse.shares * reuse.effective_price <= (
+            1_000_000 - first.shares * first.effective_price
+            + first_exit.shares * first_exit.effective_price)
+        daily = {r["date"]: r for r in result.summary["daily_concentration"]}
+        assert daily[CAL[0]]["n_symbols"] == daily[CAL[0]]["largest_weight"] == 0
+        assert daily[CAL[2]]["n_symbols"] == 1
+        assert daily[CAL[2]]["largest_symbol"] == SYM
+        weight = (first.shares + second.shares) * 10 / dict(result.nav_series)[CAL[2]]
+        assert daily[CAL[2]]["largest_weight"] == pytest.approx(weight)
+        assert daily[CAL[2]]["hhi"] == pytest.approx(weight ** 2)
+
+    def test_equal_budgets_keep_unfilled_share_in_cash(self):
+        engine = flat_engine()
+        get_bar = engine.get_bar
+        unavailable, blocked, third = "600030.SH", "600000.SH", "000333.SZ"
+        engine.get_bar = lambda symbol, day: (
+            None if symbol == unavailable else get_bar(symbol, day))
+        rows = [
+            rec(symbol=symbol, signal_date=CAL[0], rid=symbol,
+                risk="BLOCKED" if symbol == blocked else "OK",
+                prob=0.1 if symbol == SYM else 0.9)
+            for symbol in (SYM, SYM2, third, unavailable, blocked)
+        ]
+        result = self.run_short(rows, engine, risk_rules_v2())
+        buys = [e for e in result.entries if e.side == "BUY"]
+        assert {e.symbol for e in buys} == {SYM, SYM2, third}
+        assert len({e.shares for e in buys}) == 1
+        assert result.n_blocked == 1
+        for e in buys:
+            spent = e.shares * e.effective_price
+            assert spent <= 250_000 < spent + 100 * e.effective_price
+
+    def test_suspension_and_one_word_up_and_down_roll_without_reusing_pending_cash(self):
+        engine = flat_engine({
+            CAL[1]: mkbar(CAL[1], vol=0),
+            CAL[2]: mkbar(CAL[2], o=11, h=11, l=11, c=11),
+            CAL[10]: mkbar(CAL[10], o=9, h=9, l=9, c=9),
+            CAL[11]: mkbar(CAL[11], vol=0),
+        })
+        result = self.run_short([
+            rec(signal_date=CAL[0], rid="rolling"),
+            rec(symbol=SYM2, signal_date=CAL[10], rid="cash-not-settled"),
+        ], engine)
+        assert [(e.trade_date, e.side) for e in result.entries] == [
+            (CAL[3], "BUY"), (CAL[12], "SELL"),
+        ]
+        daily = {r["date"]: r for r in result.summary["daily_concentration"]}
+        assert daily[CAL[2]]["n_symbols"] == daily[CAL[12]]["n_symbols"] == 0
+        assert daily[CAL[10]]["n_symbols"] == daily[CAL[11]]["n_symbols"] == 1
+        assert daily[CAL[10]] == dict(daily[CAL[11]], date=CAL[10])
+
+    def test_midterm_uses_t40_and_keeps_r1_prediction(self):
+        cal = [(date(2026, 6, 1) + timedelta(days=i)).isoformat() for i in range(42)]
+        engine = ExecutionEngine(cal, lambda _, day: mkbar(day))
+        first = dict(rec(signal_date=cal[0], rid="a"), status="completed",
+                     created_at=f"{cal[0]} 15:00:00")
+        later = dict(rec(signal_date=cal[0], action="SELL", rid="b"), status="completed",
+                     created_at=f"{cal[0]} 16:00:00")
+        failed = dict(first, status="failed", report_id="failed", created_at=cal[0])
+        result = run_shadow_portfolio(
+            [later, failed, first], strategy_risk_adjusted_intent, engine, risk_rules_v1(),
+            holding_mode="tranche",
+        )
+        assert result.n_signals == 1
+        assert [(e.trade_date, e.side) for e in result.entries] == [
+            (cal[1], "BUY"), (cal[40], "SELL"),
+        ]
+        assert result.entries[0].shares * result.entries[0].effective_price <= 250_000
+
+    def test_default_and_explicit_latest_are_field_for_field_identical(self):
+        rows = [rec(signal_date=CAL[0], rid="first"),
+                rec(signal_date=CAL[1], rid="second"),
+                rec(signal_date=CAL[3], action="SELL", rid="exit")]
+        args = (rows, strategy_risk_adjusted_intent, flat_engine(), risk_rules_v1())
+        default = run_shadow_portfolio(*args)
+        latest = run_shadow_portfolio(*args, holding_mode=HoldingMode.LATEST_SIGNAL)
+        assert asdict(default) == asdict(latest)
+        assert default.initial_cash == 1_000_000
+        assert [e.reason for e in default.entries if e.side == "SELL"] == [
+            "preempt_by_new_signal", "final_action=SELL",
+        ]
+        assert "daily_concentration" not in default.summary
