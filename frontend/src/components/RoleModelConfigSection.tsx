@@ -13,6 +13,7 @@ import {
     ChevronRight,
 } from 'lucide-react'
 import { api } from '@/services/api'
+import SearchableProfileSelect from '@/components/SearchableProfileSelect'
 import type {
     Provider,
     ModelProfile,
@@ -397,52 +398,34 @@ export default function RoleModelConfigSection({ fetchedModels = [] }: RoleModel
                             <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
                                 🟢 多头研究员模型
                             </label>
-                            <select
+                            <SearchableProfileSelect
                                 value={presetBullProfile}
-                                onChange={(e) => setPresetBullProfile(e.target.value)}
-                                className="w-full text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-2"
-                            >
-                                <option value="">（选择多头模型 Profile）</option>
-                                {profiles.map((p) => (
-                                    <option key={p.id} value={p.id}>
-                                        [{p.provider_display_name || p.provider_type}] {p.display_name} ({p.model_name})
-                                    </option>
-                                ))}
-                            </select>
+                                onChange={setPresetBullProfile}
+                                profiles={profiles}
+                                emptyLabel="（选择多头模型 Profile）"
+                            />
                         </div>
                         <div>
                             <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
                                 🔴 空头研究员模型
                             </label>
-                            <select
+                            <SearchableProfileSelect
                                 value={presetBearProfile}
-                                onChange={(e) => setPresetBearProfile(e.target.value)}
-                                className="w-full text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-2"
-                            >
-                                <option value="">（选择空头模型 Profile）</option>
-                                {profiles.map((p) => (
-                                    <option key={p.id} value={p.id}>
-                                        [{p.provider_display_name || p.provider_type}] {p.display_name} ({p.model_name})
-                                    </option>
-                                ))}
-                            </select>
+                                onChange={setPresetBearProfile}
+                                profiles={profiles}
+                                emptyLabel="（选择空头模型 Profile）"
+                            />
                         </div>
                         <div>
                             <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1">
                                 ⚖️ 研究总监模型 (裁决)
                             </label>
-                            <select
+                            <SearchableProfileSelect
                                 value={presetManagerProfile}
-                                onChange={(e) => setPresetManagerProfile(e.target.value)}
-                                className="w-full text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-2"
-                            >
-                                <option value="">（选择研究总监 Profile）</option>
-                                {profiles.map((p) => (
-                                    <option key={p.id} value={p.id}>
-                                        [{p.provider_display_name || p.provider_type}] {p.display_name} ({p.model_name})
-                                    </option>
-                                ))}
-                            </select>
+                                onChange={setPresetManagerProfile}
+                                profiles={profiles}
+                                emptyLabel="（选择研究总监 Profile）"
+                            />
                         </div>
                     </div>
                 )}
@@ -468,16 +451,17 @@ export default function RoleModelConfigSection({ fetchedModels = [] }: RoleModel
                     </span>
                 </div>
 
-                <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden divide-y divide-slate-200 dark:divide-slate-800">
-                    {ROLE_GROUPS.map((group) => {
+                {/* No overflow-hidden here: it would clip the model picker's dropdown on the last rows. */}
+                <div className="border border-slate-200 dark:border-slate-800 rounded-xl divide-y divide-slate-200 dark:divide-slate-800">
+                    {ROLE_GROUPS.map((group, groupIndex) => {
                         const isCollapsed = collapsedGroups[group.key]
                         return (
-                            <div key={group.key} className="bg-white dark:bg-slate-950">
+                            <div key={group.key} className="bg-white dark:bg-slate-950 first:rounded-t-xl last:rounded-b-xl">
                                 {/* Group Header */}
                                 <button
                                     type="button"
                                     onClick={() => toggleGroup(group.key)}
-                                    className="w-full flex items-center justify-between px-4 py-3 bg-slate-50 dark:bg-slate-900/80 hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors text-left"
+                                    className={`w-full flex items-center justify-between px-4 py-3 bg-slate-50 dark:bg-slate-900/80 hover:bg-slate-100 dark:hover:bg-slate-900 transition-colors text-left ${groupIndex === 0 ? 'rounded-t-xl' : ''}`}
                                 >
                                     <div className="flex items-center gap-2">
                                         {isCollapsed ? (
@@ -528,25 +512,17 @@ export default function RoleModelConfigSection({ fetchedModels = [] }: RoleModel
 
                                                     {/* Model Profile Selector */}
                                                     <div className="md:col-span-4">
-                                                        <select
+                                                        <SearchableProfileSelect
                                                             value={currentBound}
-                                                            onChange={(e) =>
+                                                            onChange={(profileId) =>
                                                                 setDraftBindings((prev) => ({
                                                                     ...prev,
-                                                                    [roleKey]: e.target.value,
+                                                                    [roleKey]: profileId,
                                                                 }))
                                                             }
-                                                            className="w-full text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 p-2 text-slate-800 dark:text-slate-200"
-                                                        >
-                                                            <option value="">
-                                                                (继承 Tier 默认 / 全局降级)
-                                                            </option>
-                                                            {profiles.map((p) => (
-                                                                <option key={p.id} value={p.id}>
-                                                                    [{p.provider_display_name || p.provider_type}] {p.display_name} ({p.model_name})
-                                                                </option>
-                                                            ))}
-                                                        </select>
+                                                            profiles={profiles}
+                                                            emptyLabel="(继承 Tier 默认 / 全局降级)"
+                                                        />
                                                     </div>
 
                                                     {/* Effective Resolved Model Badge */}
