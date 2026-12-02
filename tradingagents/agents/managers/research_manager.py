@@ -4,7 +4,7 @@ import json
 import logging
 import re
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from tradingagents.dataflows.config import get_config
 from tradingagents.dataflows.sw_industry import resolve_sw_l1_benchmark
@@ -2101,6 +2101,29 @@ def create_research_manager(llm, memory, custom_prompt: str = "", placement: Pla
             "smart_money_report": smart_money_report,
             "volume_price_report": volume_price_report,
         }
+        report_chars = sum(len(report or "") for report in seven_reports.values())
+
+        async def _verify_in_thread(
+            name: str,
+            verify: Callable[..., Any],
+            *,
+            response_chars: int = 0,
+            **kwargs: Any,
+        ) -> Any:
+            claim_count = len(claims or ())
+
+            def timed_check() -> Any:
+                started = time.perf_counter()
+                try:
+                    return verify(**kwargs)
+                finally:
+                    _logger.info(
+                        "[research_manager] verification=%s input_chars=%d claims=%d elapsed_ms=%.1f",
+                        name, report_chars + response_chars, claim_count,
+                        (time.perf_counter() - started) * 1000,
+                    )
+
+            return await asyncio.to_thread(timed_check)
 
         pass_info = {
             "macro_report": (macro_mode, macro_chars),
@@ -2286,14 +2309,16 @@ def create_research_manager(llm, memory, custom_prompt: str = "", placement: Pla
                 reasons=failed_reasons
             )
             truth_evaluator = EvidenceFactualTruthEvaluator()
-            claims_verification = truth_evaluator.evaluate_claims(
+            claims_verification = await _verify_in_thread(
+                "pregate_evaluate_claims", truth_evaluator.evaluate_claims,
                 claims=claims,
                 seven_reports=seven_reports,
                 market_data_context=effective_market_data_context,
                 analysis_baseline_date=analysis_baseline_date,
                 social_data_context=social_data_context,
             )
-            claim_evidence_summary = truth_evaluator.aggregate_claim_evidence(
+            claim_evidence_summary = await _verify_in_thread(
+                "pregate_aggregate_claim_evidence", truth_evaluator.aggregate_claim_evidence,
                 claims=claims,
                 claims_verification=claims_verification,
                 analysis_baseline_date=analysis_baseline_date or None,
@@ -2359,14 +2384,16 @@ def create_research_manager(llm, memory, custom_prompt: str = "", placement: Pla
 
         # ── 事实核验与 Claim 证据链聚合 (Fact Checking & Claim Evidence Aggregation) ──
         truth_evaluator = EvidenceFactualTruthEvaluator()
-        claims_verification = truth_evaluator.evaluate_claims(
+        claims_verification = await _verify_in_thread(
+            "evaluate_claims", truth_evaluator.evaluate_claims,
             claims=claims,
             seven_reports=seven_reports,
             market_data_context=effective_market_data_context,
             analysis_baseline_date=analysis_baseline_date,
             social_data_context=social_data_context,
         )
-        claim_evidence_summary = truth_evaluator.aggregate_claim_evidence(
+        claim_evidence_summary = await _verify_in_thread(
+            "pre_stream_aggregate_claim_evidence", truth_evaluator.aggregate_claim_evidence,
             claims=claims,
             claims_verification=claims_verification,
             analysis_baseline_date=analysis_baseline_date or None,
@@ -2439,7 +2466,8 @@ def create_research_manager(llm, memory, custom_prompt: str = "", placement: Pla
             tiebreak_status_desc = "标准流程"
 
         challenges = investment_debate_state.get("challenges", [])
-        challenges_verification = truth_evaluator.evaluate_challenges(
+        challenges_verification = await _verify_in_thread(
+            "evaluate_challenges", truth_evaluator.evaluate_challenges,
             challenges=challenges,
             seven_reports=seven_reports,
             market_data_context=effective_market_data_context,
@@ -2681,6 +2709,12 @@ def create_research_manager(llm, memory, custom_prompt: str = "", placement: Pla
             )
             return bool(ok)
 
+        async def _verify_revision_consistency(candidate: str) -> bool:
+            return await _verify_in_thread(
+                "revision_consistency", _rm_consistency_ok,
+                response_chars=len(candidate), candidate=candidate,
+            )
+
         def _rm_failed_checks(candidate: str) -> tuple[list, list]:
             """DAV-1267 R1：对原稿确定性跑同一套一致性检查，返回
             ``(failed_checks 清单, E-04 命中记录)``。零 LLM。
@@ -2721,7 +2755,10 @@ def create_research_manager(llm, memory, custom_prompt: str = "", placement: Pla
         # 零额外计算、零调用。
         _e04_req = None
         if e04_revision_enabled():
-            _failed_list, _e04_hits = _rm_failed_checks(full_content)
+            _failed_list, _e04_hits = await _verify_in_thread(
+                "e04_failed_checks", _rm_failed_checks,
+                response_chars=len(full_content), candidate=full_content,
+            )
             _e04_req = {
                 "triggered": e04_only_failures(_failed_list),
                 "hits": _e04_hits,
@@ -2748,12 +2785,13 @@ def create_research_manager(llm, memory, custom_prompt: str = "", placement: Pla
             state, role_key="research_manager", report_field="investment_plan",
             text=full_content, llm=llm,
             orig_messages=prompt,
-            deterministic_check=_rm_consistency_ok,
+            deterministic_check=_verify_revision_consistency,
             e04=_e04_req,
         )
 
-        manager_verdict = extract_and_validate_manager_verdict(
-
+        manager_verdict = await _verify_in_thread(
+            "final_extract_and_validate_manager_verdict", extract_and_validate_manager_verdict,
+            response_chars=len(full_content),
             raw_response=full_content,
             claims_verification=claims_verification,
             claims=claims,
@@ -2762,7 +2800,8 @@ def create_research_manager(llm, memory, custom_prompt: str = "", placement: Pla
             market_data_context=effective_market_data_context,
             seven_reports=seven_reports,
         )
-        claim_evidence_summary = truth_evaluator.aggregate_claim_evidence(
+        claim_evidence_summary = await _verify_in_thread(
+            "final_aggregate_claim_evidence", truth_evaluator.aggregate_claim_evidence,
             claims=claims,
             claims_verification=claims_verification,
             analysis_baseline_date=analysis_baseline_date or None,
@@ -2796,7 +2835,9 @@ def create_research_manager(llm, memory, custom_prompt: str = "", placement: Pla
         # evidence_basis（warning-only，幂等）。
         refresh_evidence_basis(manager_verdict)
 
-        er_valid, er_violations = validate_manager_expectation_revision_consumption(
+        er_valid, er_violations = await _verify_in_thread(
+            "final_e04_validation", validate_manager_expectation_revision_consumption,
+            response_chars=len(full_content),
             manager_verdict=manager_verdict,
             raw_response=full_content,
             expectation_revisions=expectation_revisions,

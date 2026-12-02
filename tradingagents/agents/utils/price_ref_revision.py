@@ -27,11 +27,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import logging
 import os
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, MutableMapping, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Mapping, MutableMapping, Optional, Tuple
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 
@@ -437,11 +438,17 @@ def _base_record(role_key: str, report_field: str,
     }
 
 
-def _safe_check(check: Callable[[str], bool], text: str) -> bool:
+_DeterministicCheck = Callable[[str], bool | Awaitable[bool]]
+
+
+async def _safe_check(check: _DeterministicCheck, text: str) -> bool:
     """确定性检查执行器：返回 True=通过；检查自身异常按不通过处理
     （宁可丢弃返修稿，不让未过检查的文字下行）。"""
     try:
-        return bool(check(text))
+        result = check(text)
+        if inspect.isawaitable(result):
+            result = await result
+        return bool(result)
     except Exception:
         logger.exception("[price_ref_revision] deterministic check raised")
         return False
@@ -468,7 +475,7 @@ async def maybe_revise_role_report(
     text: str,
     llm: Any,
     orig_messages: Any = None,
-    deterministic_check: Optional[Callable[[str], bool]] = None,
+    deterministic_check: Optional[_DeterministicCheck] = None,
     e04: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[str, Dict[str, Any]]:
     """R1+R2+R3：检查 -> （有问题时）返修一次 -> 保护 -> 记录。
@@ -476,7 +483,7 @@ async def maybe_revise_role_report(
     ``orig_messages``：该角色原始调用的完整消息序列/裸 prompt（V2），
     返修请求追加在其后；缺省时只发 [原稿, 返修要求] 的降级序列。
     ``deterministic_check``：该角色的确定性检查（V3），签名
-    ``(text) -> bool``，返修稿必须通过才被采用。
+    ``(text) -> bool | Awaitable[bool]``，返修稿必须通过才被采用。
 
     返回 ``(最终采用文本, 记录)``。记录由调用方并入
     ``state[PRICE_REF_REVISION_STATE_KEY][role_key]``。
@@ -579,8 +586,8 @@ async def maybe_revise_role_report(
     # → consistency_regression；原稿也未过 → revised_check_failed。
     # E-04 场景下该检查包含 E-04 守卫复检（R4：守卫与完整一致性全过）。
     if deterministic_check is not None:
-        orig_ok = _safe_check(deterministic_check, text)
-        rev_ok = _safe_check(deterministic_check, revised)
+        orig_ok = await _safe_check(deterministic_check, text)
+        rev_ok = await _safe_check(deterministic_check, revised)
         rec["orig_check_passed"] = orig_ok
         rec["revised_check_passed"] = rev_ok
         if not rev_ok:

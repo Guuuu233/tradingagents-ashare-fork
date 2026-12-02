@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from unittest.mock import MagicMock
 
 import pytest
@@ -406,6 +407,77 @@ class TestManagerVerdictConsistencyHardGate:
 
 class TestResearchManagerIntegrationNode:
     """Integration test for create_research_manager execution node and state persistence."""
+
+    @pytest.mark.parametrize("with_revision", [False, True])
+    def test_verification_runs_off_loop_with_role_and_horizon(self, monkeypatch, caplog, with_revision):
+        from api.usage_logging import current_llm_horizon, current_llm_role
+        from tradingagents.agents.managers import research_manager
+        from tradingagents.agents.utils import price_ref_revision
+        from tradingagents.graph.setup import _with_llm_role
+
+        calls = []
+
+        def capture(method, function):
+            def observed(*args, **kwargs):
+                calls.append((
+                    method, threading.get_ident(), current_llm_role.get(), current_llm_horizon.get(),
+                ))
+                return function(*args, **kwargs)
+            return observed
+
+        monkeypatch.setattr(
+            EvidenceFactualTruthEvaluator, "evaluate_claims",
+            capture("claims", EvidenceFactualTruthEvaluator.evaluate_claims),
+        )
+        monkeypatch.setattr(
+            research_manager, "extract_and_validate_manager_verdict",
+            capture("verdict", research_manager.extract_and_validate_manager_verdict),
+        )
+        monkeypatch.setattr(research_manager, "resolve_sw_l1_benchmark", lambda *args: (None, None))
+        monkeypatch.setattr(research_manager, "e04_revision_enabled", lambda: True)
+        monkeypatch.setenv("TA_PRICE_REF_REVISION_ENABLED", "1" if with_revision else "0")
+        caplog.set_level("INFO", logger=research_manager.__name__)
+
+        response = (
+            '<!-- MANAGER_VERDICT: {"winner":"tie","direction":"中性",'
+            '"reason":"证据不足","adopted_claim_ids":[],"rejected_claim_ids":[]} -->'
+        )
+        if with_revision:
+            async def revise(*args, **kwargs):
+                return response
+
+            monkeypatch.setattr(price_ref_revision, "_invoke_revision_llm", revise)
+            monkeypatch.setattr(
+                price_ref_revision, "check_role_price_refs",
+                MagicMock(side_effect=[[{"value": 20, "kind": "unspecified_basis"}], []]),
+            )
+        llm = MagicMock()
+        llm.astream = MagicMock(side_effect=lambda prompt: _fake_stream(response))
+        memory = MagicMock()
+        memory.get_memories.return_value = []
+        node = _with_llm_role("Research Manager", create_research_manager(llm, memory))
+
+        async def run_node():
+            token = current_llm_horizon.set("medium")
+            try:
+                result = await node(_make_seven_reports_state())
+                assert current_llm_role.get() is None
+                return result
+            finally:
+                current_llm_horizon.reset(token)
+
+        loop_thread = threading.get_ident()
+        result = asyncio.run(run_node())
+
+        verdict_count = 4 if with_revision else 2
+        assert [method for method, *_ in calls] == ["claims"] + ["verdict"] * verdict_count
+        assert all(worker != loop_thread for _, worker, _, _ in calls)
+        assert all((role, horizon) == ("Research Manager", "medium") for _, _, role, horizon in calls)
+        assert "verification=evaluate_claims input_chars=" in caplog.text
+        assert "claims=6 elapsed_ms=" in caplog.text
+        if with_revision:
+            assert result["price_ref_revision"]["research_manager"]["adopted"] == "revised"
+            assert caplog.text.count("verification=revision_consistency ") == 2
 
     def test_research_manager_executes_and_persists_verdict_and_manifest(self):
         state = _make_seven_reports_state()
