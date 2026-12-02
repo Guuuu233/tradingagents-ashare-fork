@@ -10,7 +10,7 @@
 * P3b 金额后的「合计」不得把单日值改判为累计；
 * P3c 逐日序列按项序对齐交易日，首项不是区间合计；
 * P4a 同句多窗口按紧邻金额的显式窗口绑定；
-* P4b 「从 A 递减至 B，再到 C」与前文日期序列共用日期；
+* P4b 未带日期的多值过渡链不能借用前文日期序列；
 * P5 主体/窗口不唯一时 `unverifiable`，不触发下游阻断；
 * 四类人造真错与 DAV-2452 的 3 份历史真错必须继续被拦截。
 """
@@ -212,17 +212,12 @@ def test_p4a_nearest_explicit_window_wins():
     assert mention["date"] == "2026-11-10"
 
 
-def test_p4b_transition_chain_shares_the_dated_series():
+def test_p4b_undated_transition_chain_does_not_inherit_dates_from_prior_rows():
     case = BY_ID[full_id("7b7b3905")]
-    opening = find(case, "3.33")[0]
-    middle = find(case, "0.99")[0]
-    closing = [
-        mention for mention in find(case, "0.59")
-        if mention["date"] == "2026-11-19"
-    ][0]
-    assert (opening["kind"], opening["date"]) == ("dated", "2026-11-17"), opening
-    assert middle["date"] == "2026-11-18", middle
-    assert closing["date"] == "2026-11-19", closing
+    assert "0.99" not in values(case)
+    # The model's actual date rows remain independently verifiable.
+    assert find(case, "3.3315")[0]["date"] == "2026-11-17"
+    assert find(case, "0.9951")[0]["date"] == "2026-11-18"
     assert replay(case)["status"] == "matched"
 
 
@@ -367,7 +362,8 @@ def test_parenthetical_stock_true_error_is_blocked(modifier):
 # 返修 🟡-2：多段逐日序列的 dedupe 不能因 series_index 重计而碰撞
 # ---------------------------------------------------------------------------
 
-def test_multi_stage_series_does_not_dedupe_away_the_second_stage():
+@pytest.mark.parametrize("separator", ["；", "\n"], ids=["same-line", "separate-lines"])
+def test_multi_stage_series_does_not_dedupe_away_the_second_stage(separator):
     records = _records([
         ("2026-11-03", "1.0"),
         ("2026-11-04", "1.0"),
@@ -375,8 +371,8 @@ def test_multi_stage_series_does_not_dedupe_away_the_second_stage():
         ("2026-11-06", "1.0"),
     ])
     text = (
-        "阶段一（11-03 至 11-04）主力净流出（+1.0 亿元、+1.0 亿元）；"
-        "阶段二（11-05 至 11-06）主力净流出（-9.99 亿元、+1.0 亿元）。"
+        "阶段一（11-03 至 11-04）主力净流出（+1.0 亿元、+1.0 亿元）"
+        f"{separator}阶段二（11-05 至 11-06）主力净流出（-9.99 亿元、+1.0 亿元）。"
     )
     result = _validate(text, records, as_of="2026-11-06")
     assert result["status"] == "mismatch", result

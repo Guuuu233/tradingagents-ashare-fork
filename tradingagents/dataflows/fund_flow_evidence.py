@@ -2477,6 +2477,49 @@ _MODEL_CONDITION = re.compile(
     r"能否|是否|需(?:达到|突破|维持)|维持在.*以上|[>≥].*亿元?/日"
 )
 _MODEL_CURRENT = re.compile(r"今日|当日|实测|当前|截至分析日")
+_MODEL_ASOF_MARKER = re.compile(r"今日|当日|本日|当前单日|截至分析日")
+_MODEL_SELECTED_READING = re.compile(r"(?:采信|选定|实测)[^，,。；;|]{0,20}r0_net\s*=", re.I)
+_MODEL_REFERENCE_SOURCE = re.compile(
+    r"阶段[一1](?:宏观|技术|报告|数据|口径|提到|引用|主力|资金|净额|净流[入出])|"
+    r"(?:他源|第三方|其他来源|另一(?:来源|口径|数据链)|不同口径|外部(?:报告|来源))"
+    r"(?:的|引用|数据|报告|显示|[：:])"
+)
+_MODEL_OWN_SOURCE = re.compile(
+    r"本(?:股|标的|报告|序列|源)|"
+    r"(?:东方财富|东财)(?:直连|同日|当日|[\s*\x60_]*(?:r0[\s_\-]*net|主力))",
+    re.IGNORECASE,
+)
+_MODEL_SUBWINDOW = re.compile(
+    rf"(?:其余|剩余)\s*{_INTERVAL_NUM}\s*(?:个?交易日|天|日)"
+    r"[^，,。；;|]{0,14}(?:累[计积]|合计|总计)"
+)
+_MODEL_PRIOR_TOTAL = re.compile(
+    rf"前\s*({_INTERVAL_NUM})\s*(?:个?交易日|日)\s*"
+    r"(?:主力(?:资金)?|资金|净额|的|\s)*(?:累[计积]|合计|总计)"
+)
+_MODEL_CONDITION_OPERATOR = re.compile(r"(?:[≥≤]|[><＞＜]=?|至少|至多)\s*[*_\x60\s]*$")
+_MODEL_AUXILIARY_AMOUNT = re.compile(
+    r"(?:流通市值|总市值|市值|成交额|成交金额|流通盘|均值|日均|平均(?:值|净额|净流[入出])?)"
+    r"(?:(?:大约|高达|不足|超过|介于|[为仅约达有的是近])|[\s：:（(*_\x60]){0,16}"
+    r"(?:[+−\-]\s*)?$"
+)
+_MODEL_AUXILIARY_SUFFIX = re.compile(
+    r"^(?:元)?[\s*_\x60]*(?:(?:以上|以下|左右|量级)?的\s*)?"
+    r"(?:级\s*)?(?:流通盘|总股本|流通市值|总市值|市值|成交额|成交金额)"
+)
+_MODEL_RATIO_ESTIMATE = re.compile(
+    r"(?:按|依据|根据|由|用|从)[^，,。；;|]{0,30}(?:市值|成交额|比率|占比|比例|[%％])"
+    r"[^，,。；;|]{0,18}(?:反推|倒推|推算|折算|估算)"
+)
+_MODEL_DIRECT_WINDOW = re.compile(
+    rf"(?:近|过去|最近)?\s*{_INTERVAL_NUM}\s*(?:个?交易日|日)"
+    r"\s*(?:聚合|累[计积]|合计|主力|资金)"
+)
+_MODEL_OWN_READING = re.compile(r"r0[\s_\-]*net|主力[^，,。；;|]{0,12}?(?:净额|净流[入出])", re.I)
+_MODEL_GROSS_SUFFIX = re.compile(r"^(?:元)?[\s*\x60]*的?\s*(?:总|总资金)(?:流入|流出)")
+_MODEL_AUXILIARY_READING = re.compile(r"(?:较|相较|相比)[^，,。；;|]{0,22}(?:均值|日均|平均值)")
+_MODEL_TABLE_SPLIT = re.compile(r"亿(?:元)?[*_\x60\s]*(/)(?=[^/|\n]*\d[\d.]*\s*亿)")
+
 _MODEL_OTHER_SUBJECT = re.compile(r"板块|行业|全市场|两市|概念|可比公司|同行|龙头")
 _MODEL_LOWER_BOUND = re.compile(r"(?:不低于|突破|超过|超|逾)\s*$")
 _MODEL_UPPER_BOUND = re.compile(r"(?:不足|低于|不到)\s*$")
@@ -2595,7 +2638,8 @@ _MODEL_ENUM_DELIMITER = re.compile(r"[、，,]|以及|及|与|和")
 # DAV-2469 P2: 明确标注为「触发/预警/阈值」的情景是条件值，不是实际读数。
 # 只认显式词组，避免把「条件」「预警」等在标题/推演段的泛用词当成条件作用域。
 _MODEL_EXPLICIT_CONDITION = re.compile(
-    r"触发条件|触发阈值|预警条件|预警阈值|观察条件|观察阈值|阈值触发|条件阈值"
+    r"触发条件|触发阈值|预警条件|预警阈值|观察条件|观察阈值|阈值触发|条件阈值|"
+    r"(?:做多|做空|买入|卖出|加仓|减仓|止盈|止损|风控)触发|止损信号"
 )
 # DAV-2469 P1: 括号/顿号并列列表里的「主体 + 金额」。
 _MODEL_LIST_SUBJECT = re.compile(
@@ -2630,10 +2674,10 @@ _MODEL_SERIES_CUE = re.compile(
     r"(?:序列)?分别(?:录得|录|为|达|是|流入|流出|增至|下降至|报)?|"
     r"依次(?:录得|为|报)?|序列为"
 )
-# DAV-2469 P4b: 「从 A 亿元递减至 B 亿元，再到 C 亿元」与前文日期序列共用日期。
+# 「从 A 递减至 B，再到 C」的数值按同句日期绑定。
 _MODEL_TRANSITION_CHAIN = re.compile(
     r"(?:从|由)\s*([+\-]?(?:\d+(?:\.\d*)?|\.\d+))\s*亿(?:元)?(?!股|手|份)"
-    r"[^\n。；;]{0,12}?(?:递减|缩减|降至|下降|回落|减少|减至|收窄)[至到]?\s*"
+    r"[^\n。；;]{0,12}?(?:递减|缩减|降[至到]|下降|回落|减少|减至|收窄)[至到]?\s*"
     r"([+\-]?(?:\d+(?:\.\d*)?|\.\d+))\s*亿(?:元)?(?!股|手|份)"
     r"(?:[^\n。；;]{0,12}?再到\s*([+\-]?(?:\d+(?:\.\d*)?|\.\d+))\s*亿(?:元)?)?"
 )
@@ -2709,11 +2753,13 @@ def _model_table_cells(line: str, offset: int) -> list[tuple[int, int, str]]:
 
 
 def _model_table_role(header: str) -> str:
-    if re.search(r"前提|条件", header):
+    if re.search(r"前提|条件|阈值|门槛", header):
         return "premise"
+    if _model_bare_table_field(header):
+        return "label"
     if re.search(r"日期|时点|时间|分析日|交易日|数据日|截至", header):
         return "time"
-    if re.fullmatch(r"(?:证券|标的|股票|个股)(?:代码|名称)?[A-Za-z0-9]*", re.sub(r"[\s*`]", "", header)):
+    if re.fullmatch(r"(?:对象|证券|标的|股票|个股)(?:代码|名称)?[A-Za-z0-9]*", re.sub(r"[\s*`]", "", header)):
         return "subject"
     return "label"
 
@@ -2721,7 +2767,7 @@ def _model_table_role(header: str) -> str:
 def _model_table_group(header: str) -> str:
     return re.sub(
         r"资金数据|数据表现|实际值|资金|数据|主力|净额|数值|读数|时点|日期|时间|"
-        r"分析日|交易日|数据日|前提|条件|截至|证券|标的|股票|个股|代码|名称|[\s*`()（）\[\]：:]", "", header,
+        r"分析日|交易日|数据日|前提|条件|截至|对象|证券|标的|股票|个股|代码|名称|[\s*`()（）\[\]：:]", "", header,
     )
 
 
@@ -2760,7 +2806,13 @@ def _model_table_row_scopes(
     cells: list[tuple[int, int, str]], headers: list[str],
 ) -> list[dict[str, Any]]:
     roles = [_model_table_role(headers[i]) if i < len(headers) else "label" for i in range(len(cells))]
-    values = [i for i, (_, _, content) in enumerate(cells) if _MODEL_YI_NUMBER.search(content)]
+    values = [
+        i for i, (_, _, content) in enumerate(cells)
+        if _MODEL_YI_NUMBER.search(content) or (
+            i < len(headers) and _model_bare_table_field(headers[i])
+            and _MODEL_TABLE_AMOUNT.fullmatch(content)
+        )
+    ]
     # Ownership follows the table layout, not just cells containing amounts.
     # An empty/unavailable data slot still owns its timestamp/premise; omitting
     # it lets an unnamed repeated group's context leak into a neighboring fact.
@@ -2771,6 +2823,11 @@ def _model_table_row_scopes(
             ))
         )
     ]
+    row_date = next((
+        content for i, (_, _, content) in enumerate(cells)
+        if i < len(headers) and headers[i].strip(" *_`") in {"日期", "交易日"}
+        and _iter_model_dates(content)
+    ), "")
     bound = {
         i: _model_table_owner(i, headers, roles, data_columns)
         for i, role in enumerate(roles) if role in {"time", "premise", "subject"}
@@ -2794,7 +2851,10 @@ def _model_table_row_scopes(
     scopes: list[dict[str, Any]] = []
     for column in values:
         start, end, content = cells[column]
-        times = " ".join(cells[i][2] for i, owner in bound.items() if owner == column and roles[i] == "time")
+        times = row_date or " ".join(
+            cells[i][2] for i, owner in bound.items()
+            if owner == column and roles[i] == "time"
+        )
         premises = " ".join(
             cells[i][2] for i, owner in bound.items()
             if owner == column and (roles[i] == "premise" or i in conditional_label)
@@ -2809,6 +2869,8 @@ def _model_table_row_scopes(
                 field_label = prior
         scopes.append({
             "start": start, "end": end, "content": content, "time": times,
+            "header": headers[column] if column < len(headers) else "",
+            "role": roles[column],
             "premise": premises, "labels": labels, "field_label": field_label,
             "subject": subject, "subject_bound": subject_bound,
         })
@@ -2820,6 +2882,7 @@ def _model_table_scopes(text: str) -> dict[int, list[dict[str, Any]]]:
     rows: dict[int, list[dict[str, Any]]] = {}
     headers: list[str] = []
     previous: list[tuple[int, int, str]] = []
+    previous_offset = 0
     offset = 0
     for line in text.splitlines(keepends=True):
         if not line.lstrip().startswith("|"):
@@ -2828,11 +2891,25 @@ def _model_table_scopes(text: str) -> dict[int, list[dict[str, Any]]]:
             cells = _model_table_cells(line, offset)
             if cells and all(re.fullmatch(r":?-+:?", cell[2]) for cell in cells):
                 headers = [cell[2] for cell in previous]
+                rows[previous_offset] = []
             else:
                 rows[offset] = _model_table_row_scopes(cells, headers)
-                previous = cells
+                previous, previous_offset = cells, offset
         offset += len(line)
     return rows
+
+
+_MODEL_TABLE_AMOUNT = re.compile(rf"[ \t*_\x60$]*({_MODEL_NUMBER})[ \t*_\x60$]*")
+
+
+def _model_bare_table_field(header: str) -> str | None:
+    if "亿" not in header:
+        return None
+    if _MODEL_OWN_NET_LABEL.search(header):
+        return "r0_net"
+    if re.search(r"netamount|总资金净额", header, re.IGNORECASE):
+        return "netamount"
+    return None
 
 
 def _model_is_conditional(
@@ -2847,7 +2924,7 @@ def _model_is_conditional(
         point = table_scope["time"] + " " + table_scope["field_label"]
         labels += " " + table_scope["labels"]
         sentence_prefix = table_scope["prefix"]
-        if re.search(r"若|如果", table_scope["premise"]):
+        if table_scope["role"] == "premise" or re.search(r"若|如果", table_scope["premise"]):
             return True
     # DAV-2469 P2: 「触发条件/预警阈值」等显式情景即使带「当日」措辞，也不是
     # 实际读数；但不能用章节级 labels 把整节实际读数都判成条件值（返修 🟡-3）。
@@ -2863,7 +2940,7 @@ def _model_is_conditional(
         labels += " " + header.group(1)
     if _MODEL_CONDITION.search(content) or re.search(r"若|如果", sentence_prefix):
         return True
-    current = bool(_MODEL_CURRENT.search(content + " " + point))
+    current = bool(_MODEL_CURRENT.search(content + " " + point) or _MODEL_SELECTED_READING.search(content))
     if requested_as_of and not current:
         current = any(
             _resolve_model_date(year, month, day, requested_as_of) == requested_as_of
@@ -2942,6 +3019,8 @@ def _model_subject_is_other(
     symbol: str | None, names: Mapping[str, str],
 ) -> bool:
     clause_prefix = text[clause_start:number_start]
+    if re.search(r"指数(?:整体)?(?:主力|资金|净流[入出])", clause_prefix):
+        return True
     if not symbol:
         return any(marker in clause_prefix for marker in _OUT_OF_SCOPE_MARKERS)
     code_match = re.search(r"\d{6}", symbol)
@@ -3578,49 +3657,24 @@ def _model_series_scope(
     return build(local_opening, local_number, index, len(items))
 
 
-def _model_dated_series_blocks(text: str, before: int) -> list[list[tuple[tuple[int, int, int], str]]]:
-    """DAV-2469 P4b: 金额句之前最近的逐日序列块 [(date_ctx, value_text), ...]."""
-    blocks: list[list[tuple[tuple[int, int, int], str]]] = []
-    current: list[tuple[tuple[int, int, int], str]] = []
-    for line in text[:before].splitlines(keepends=True):
-        if _MODEL_SEQUENCE_ROW.match(line):
-            dates = _iter_model_dates(line)
-            amounts = list(_MODEL_ANY_YI_AMOUNT.finditer(line))
-            if dates and amounts:
-                current.append((dates[0][2:], amounts[0].group(1)))
-        elif line.strip() and current:
-            blocks.append(current)
-            current = []
-    if current:
-        blocks.append(current)
-    return blocks
-
-
 def _model_transition_chain_dates(
     text: str, sent_start: int, sent_end: int,
-) -> dict[int, tuple[int, int, int]]:
-    """DAV-2469 P4b: 「从 A 递减至 B，再到 C」与前文日期序列共用日期。"""
+) -> dict[int, tuple[int | None, int, int] | None]:
+    """Date endpoints from this sentence; mark undated multi-value chains ambiguous."""
     sentence = text[sent_start:sent_end]
     match = _MODEL_TRANSITION_CHAIN.search(sentence)
     if match is None:
         return {}
-    values = [
-        (1, match.group(1)),
-        (2, match.group(2)),
-        (3, match.group(3)),
-    ]
-    values = [(index, value) for index, value in values if value is not None]
-    blocks = _model_dated_series_blocks(text, sent_start)
-    if not blocks:
+    head = sentence[:match.start()]
+    if _MODEL_CUMULATIVE.search(head):
         return {}
-    dates = [date_ctx for date_ctx, _value in blocks[-1]]
-    if len(dates) < len(values):
-        return {}
-    tail = dates[-len(values):]
-    return {
-        sent_start + match.start(index): tail[position]
-        for position, (index, _value) in enumerate(values)
-    }
+    starts = [sent_start + match.start(i) for i in (1, 2, 3) if match[i]]
+    dates = [date[2:] for date in _iter_model_dates(head)]
+    if len(dates) == len(starts):
+        return dict(zip(starts, dates))
+    if len(starts) > 2 or len(dates) > 1:
+        return dict.fromkeys(starts)
+    return {}
 
 
 def _model_own_net_scope(prefix: str) -> bool:
@@ -3770,7 +3824,10 @@ def _model_enumerated_item_bounds(
     return item_start, item_end, bool(_iter_model_dates(text[item_start:number_start]))
 
 
-def _iter_model_amount_matches(text: str, line_labels: Mapping[int, str]):
+def _iter_model_amount_matches(
+    text: str, line_labels: Mapping[int, str],
+    table_scopes: Mapping[int, list[dict[str, Any]]],
+):
     """Yield ``(field, match)`` for field patterns plus own-net scoped amounts.
 
     The second pass fires where the clause prefix itself names the individual
@@ -3836,13 +3893,82 @@ def _iter_model_amount_matches(text: str, line_labels: Mapping[int, str]):
             # 括号内是前一个合计值的逐日拆分（「两日主力净流入3亿元（9月23日
             # 1亿元、9月24日2亿元）」），拆分项不另立一条当期读数。
             continue
-        if _MODEL_ANY_YI_AMOUNT.search(prefix) and re.search(r"(?:至|到)\s*", prefix[-4:]):
+        if (
+            _MODEL_ANY_YI_AMOUNT.search(prefix)
+            and re.search(r"(?:至|到)\s*", prefix[-4:])
+            and not _MODEL_AUXILIARY_READING.search(prefix)
+        ):
             # 「由 A 亿元缩减至 B 亿元」：B 是过渡句终点值，由
             # `_model_transition_endpoint` 按当期/窗口粒度单独比对，
             # 不能再当成另一条独立日度读数重复入队。
             continue
         if _model_own_net_scope(prefix):
             yield "r0_net", match
+
+    for scopes in table_scopes.values():
+        for scope in scopes:
+            field = _model_bare_table_field(scope["header"])
+            if field and _iter_model_dates(scope["time"]):
+                match = _MODEL_TABLE_AMOUNT.fullmatch(text, scope["start"], scope["end"])
+                if match:
+                    yield field, match
+
+
+def _model_other_source(prefix: str, earlier: str, header: str) -> bool:
+    # Each explicitly labelled source owns its following value. A completed
+    # quote cannot claim a later independently attributed amount.
+    local = header + " " + prefix
+    foreign = list(_MODEL_REFERENCE_SOURCE.finditer(local))
+    own = list(_MODEL_OWN_SOURCE.finditer(local))
+    if foreign:
+        if not own or foreign[-1].start() > own[-1].start():
+            return True
+        between = local[foreign[-1].end():own[-1].start()]
+        # A vendor stated inside the quoted source does not open a new claim.
+        return between.count("“") > between.count("”") or between.count('"') % 2 == 1
+    if own:
+        return False
+    if not _MODEL_REFERENCE_SOURCE.search(earlier):
+        return False
+    if not _MODEL_YI_NUMBER.search(earlier):
+        return True
+    explicit = (
+        _MODEL_ASOF_MARKER.search(prefix)
+        or _MODEL_DIRECT_WINDOW.search(prefix)
+        or _iter_model_dates(prefix)
+        or _MODEL_OWN_NET_MARKER.search(prefix)
+        or re.match(r"\s*(?:而|但|然而|不过)", prefix) and _MODEL_OWN_READING.search(prefix)
+    )
+    return not explicit
+
+
+def _model_fact_date_is_current(
+    prefix: str, date_result: tuple[int | None, int, int, str] | None,
+) -> bool:
+    # 「11-20 股价上涨，当日净额 X」means 11-20. 「收敛至今日 X」
+    # starts a new day even if a historical date precedes it in this clause.
+    dates = _iter_model_dates(prefix)
+    start = dates[-1][1] if dates else 0
+    marker = _MODEL_ASOF_MARKER.search(prefix, start)
+    if not marker:
+        return False
+    return marker.group() != "当日" or date_result is None or date_result[3] == "suffix"
+
+
+def _model_table_fragment(
+    text: str, scope: Mapping[str, Any], number_start: int,
+    clause_start: int, clause_end: int,
+) -> tuple[int, int]:
+    left = max(scope["start"], clause_start)
+    right = min(scope["end"], clause_end)
+    for separator in _MODEL_TABLE_SPLIT.finditer(text, left, right):
+        at = separator.start(1)
+        if at < number_start:
+            left = at + 1
+        else:
+            right = at
+            break
+    return left, right
 
 
 def _extract_model_mentions(
@@ -3877,40 +4003,62 @@ def _extract_model_mentions(
     names = _model_security_names(text) if symbol else {}
     target_code, target_names = _model_target_identity(symbol, names)
     ranges = [(m.start(), m.end()) for m in _MODEL_AMOUNT_RANGE.finditer(text)]
-    for field, match in _iter_model_amount_matches(text, line_labels):
+    for field, match in _iter_model_amount_matches(text, line_labels, table_scopes):
+        number_start = match.start(1)
         sent_start = max(
-            (text.rfind(m, 0, match.start()) for m in ("。", "；", ";", "\n")),
+            (text.rfind(m, 0, number_start) for m in ("。", "；", ";", "\n")),
             default=-1,
         ) + 1
         sent_end = min(
             (pos for m in ("。", "；", ";", "\n") if (pos := text.find(m, match.end())) != -1),
             default=len(text),
         )
-        clause_start, clause_end = _model_clause_bounds(
-            text, match.start(), match.end()
-        )
-        clause = text[clause_start:clause_end]
-
-        if field == "netamount" and "主力" in clause:
+        clause_start, clause_end = _model_clause_bounds(text, number_start, match.end())
+        line_start = text.rfind("\n", 0, number_start) + 1
+        if line_start in table_scopes and not table_scopes[line_start]:
             continue
-        number_start = match.start(1)
-        # Postfixed scope belongs to this value/cell, not a subsequent
-        # clause or table column about the sector.
+        table_scope = next((
+            dict(scope) for scope in table_scopes.get(line_start, [])
+            if scope["start"] <= number_start < scope["end"]
+        ), None)
+        header = table_scope["header"] if table_scope else ""
+        if table_scope:
+            clause_start, clause_end = _model_table_fragment(
+                text, table_scope, number_start, clause_start, clause_end,
+            )
+            table_scope["content"] = text[clause_start:clause_end]
+            table_scope["prefix"] = text[table_scope["start"]:clause_start]
+        clause = text[clause_start:clause_end]
+        value_prefix = text[clause_start:number_start]
+        earlier = table_scope["prefix"] if table_scope else text[sent_start:clause_start]
         suffix = re.split(r"[、|]", text[match.end():clause_end], maxsplit=1)[0]
+        if field == "netamount" and (
+            "主力" in clause or table_scope and "主力" in table_scope["field_label"]
+        ):
+            continue
         if any(marker in suffix for marker in _OUT_OF_SCOPE_MARKERS):
             continue
         if not symbol and any(marker in clause for marker in _OUT_OF_SCOPE_MARKERS):
             continue
         if any(start <= number_start < end for start, end in ranges):
             continue
-        line_start = text.rfind("\n", 0, match.start()) + 1
-        table_scope = next((
-            dict(scope) for scope in table_scopes.get(line_start, [])
-            if scope["start"] <= number_start < scope["end"]
-        ), None)
-        if table_scope:
-            table_scope["content"] = text[max(clause_start, table_scope["start"]):min(clause_end, table_scope["end"])]
-            table_scope["prefix"] = text[table_scope["start"]:max(clause_start, table_scope["start"])]
+        if _model_other_source(value_prefix, earlier, header):
+            continue
+        if _MODEL_CONDITION_OPERATOR.search(value_prefix):
+            continue
+        if _MODEL_SUBWINDOW.search(value_prefix) and not _iter_model_date_ranges(value_prefix + suffix):
+            continue
+        if (
+            suffix.startswith(("股", "手", "份", "笔"))
+            or _MODEL_AUXILIARY_SUFFIX.match(suffix)
+            or _MODEL_AUXILIARY_AMOUNT.search(value_prefix)
+            or _MODEL_RATIO_ESTIMATE.search(value_prefix)
+            or re.search(r"均值|板块|行业|指数", header)
+        ):
+            continue
+        gross_suffix = _MODEL_GROSS_SUFFIX.match(suffix)
+        if gross_suffix and not _MODEL_YI_NUMBER.search(suffix[gross_suffix.end():]):
+            continue
         if _model_is_conditional(
             clause, text[sent_start:clause_start],
             line_labels.get(line_start, ""), asof, table_scope,
@@ -3923,8 +4071,9 @@ def _extract_model_mentions(
             ))
             other_subject = _model_subject_is_other(subject_prefix, 0, 0, len(subject_prefix), symbol, names)
         else:
+            subject_start = table_scope["start"] if table_scope else sent_start
             other_subject = _model_subject_is_other(
-                text, sent_start, clause_start, number_start, symbol, names,
+                text, subject_start, clause_start, number_start, symbol, names,
             )
         if other_subject:
             continue
@@ -3942,15 +4091,16 @@ def _extract_model_mentions(
             target_code, target_names,
         ):
             continue
-        value_prefix = text[clause_start:number_start]
         if (
             field == "r0_net"
             and not _MODEL_OWN_NET_MARKER.search(value_prefix)
             and _model_other_field(value_prefix)
         ):
             continue
-        matched_prefix = text[match.start():match.end()]
-        num_str = match.groups()[-1]
+        matched_prefix = text[max(clause_start, match.start()):number_start]
+        if header and not _MODEL_OWN_READING.search(matched_prefix):
+            matched_prefix += " " + header
+        num_str = match.group(1)
         value = decimal_value(num_str)
         if value is None:
             continue
@@ -4002,9 +4152,11 @@ def _extract_model_mentions(
             text, sent_start, sent_end
         )
         chain_date = chain_dates.get(number_start)
+        if number_start in chain_dates and chain_date is None:
+            continue
         date_origin: str | None = None
         if table_scope:
-            scope_clause = " ".join(table_scope[key] for key in ("field_label", "time", "content"))
+            scope_clause = " ".join(table_scope[key] for key in ("header", "field_label", "time", "content"))
             # DAV-2388 #1: 表格单元格里自带金额的括号是另一笔读数
             # （``-2.927957 亿元 (5日累计 -13.36亿)``），它的窗口不属于本格金额。
             scope_clause = _model_mask_amount_parens(scope_clause)
@@ -4014,7 +4166,7 @@ def _extract_model_mentions(
                 _model_mask_amount_parens(table_scope["content"])
             )
             if own_dates:
-                preceding = [d for d in own_dates if table_scope["start"] + d[0] < number_start]
+                preceding = [d for d in own_dates if clause_start + d[0] < number_start]
                 date_ctx = (preceding or own_dates[:1])[-1][2:]
             else:
                 bound_dates = _iter_model_dates(table_scope["field_label"] + " " + table_scope["time"])
@@ -4028,11 +4180,26 @@ def _extract_model_mentions(
                 bind_text, bind_sent_start, bind_sent_end, bind_start, bind_end,
                 number_start,
             )
-            if date_result is None:
+            current_date = _model_fact_date_is_current(value_prefix, date_result)
+            if current_date:
                 date_ctx = None
-            else:
+            elif date_result is not None:
                 date_ctx = date_result[:3]
                 date_origin = date_result[3]
+            else:
+                date_ctx = None
+            # The second value in a source contrast can share the one date
+            # explicitly stated for the two readings in this sentence.
+            if (
+                date_ctx is None and _MODEL_OWN_SOURCE.search(value_prefix)
+                and _MODEL_REFERENCE_SOURCE.search(earlier)
+                and not current_date
+                and not _MODEL_DIRECT_WINDOW.search(value_prefix)
+            ):
+                dates = _iter_model_dates(earlier)
+                if len(dates) == 1:
+                    date_ctx = dates[0][2:]
+                    date_origin = "clause"
             interval = _interval_context(
                 bind_text, bind_sent_start, bind_sent_end, bind_start, bind_end,
                 number_start,
@@ -4064,6 +4231,13 @@ def _extract_model_mentions(
             ):
                 date_ctx = None
                 date_origin = None
+        if not table_scope:
+            parenthesis = _model_enclosing_paren_span(text, number_start)
+            if parenthesis and re.match(r"[ *_`]*(?:当前单日|今日单日|当日单日)", text[parenthesis[0] + 1:number_start]):
+                bind_start, bind_end = parenthesis
+                scope_clause = text[bind_start:bind_end]
+                interval, date_ctx = None, None
+                bind_sent_start, bind_sent_end = bind_start, bind_end
         window_scope = scope_clause if table_scope else bind_text[bind_sent_start:bind_end]
         # A window elsewhere in the sentence (or the duration of a
         # trend after the amount) is not the amount's aggregation
@@ -4074,8 +4248,7 @@ def _extract_model_mentions(
         amount_suffix = bind_text[match.end():bind_end]
         if table_scope:
             amount_prefix = " ".join((
-                table_scope["field_label"], table_scope["time"],
-                text[max(clause_start, table_scope["start"]):number_start],
+                header, table_scope["field_label"], table_scope["time"], value_prefix,
             ))
             amount_suffix = text[match.end():min(clause_end, table_scope["end"])]
         amount_inside_paren = bool(_model_enclosing_paren(text, number_start))
@@ -4092,10 +4265,17 @@ def _extract_model_mentions(
         ]
         daily_labels = list(_MODEL_DAILY_MARKER.finditer(amount_prefix))
         if interval and (single_dates or daily_labels):
-            binding_start = single_dates[-1][1] if single_dates else daily_labels[-1].end()
+            binding_start = max(
+                single_dates[-1][1] if single_dates else 0,
+                daily_labels[-1].end() if daily_labels else 0,
+            )
             binding_prefix = amount_prefix[binding_start:]
             cumulative_header = amount_prefix[:binding_start]
-            if _MODEL_CUMULATIVE.search(cumulative_header) and not re.search(r"后|此前|经历", cumulative_header):
+            if (
+                header and _MODEL_DIRECT_WINDOW.search(header)
+                or _MODEL_CUMULATIVE.search(cumulative_header)
+                and not re.search(r"后|此前|经历", cumulative_header)
+            ):
                 binding_prefix = amount_prefix
             direct_scope = binding_prefix + " " + (
                 amount_suffix if _MODEL_CUMULATIVE.search(amount_suffix) else ""
@@ -4108,7 +4288,10 @@ def _extract_model_mentions(
                 scope_clause = window_scope = direct_scope
         # DAV-2373 #6: 金额前自带「N日累计」标签时，这个 N 就是聚合窗口，
         # 句内趋势修饰语（「近两个交易日」）不得覆盖它。
+        prior_total = _MODEL_PRIOR_TOTAL.search(amount_prefix)
         explicit_window = _model_explicit_window_days(amount_prefix)
+        if prior_total and not explicit_window:
+            explicit_window = _cn_int(prior_total[1])
         if explicit_window:
             interval = ("interval", explicit_window, "explicit")
         own_window = bool(
@@ -4147,6 +4330,13 @@ def _extract_model_mentions(
                         window_scope, number_start - bind_sent_start,
                         amount_inside_paren=amount_inside_paren,
                     )
+            if date_range is None and kind == "interval":
+                postfix = re.match(r"(?:元)?[ *`]*[（(]([^）)]+)[）)]", amount_suffix)
+                if postfix:
+                    date_range = next((
+                        item for item in _iter_model_date_ranges(postfix[1])
+                        if item.group() == postfix[1].strip()
+                    ), None)
             if date_range:
                 month, day, end_month, end_day = date_range.groups()
                 range_start = _resolve_model_date(
@@ -4331,6 +4521,11 @@ def _extract_model_mentions(
                 "window_start": window_start,
                 "comparison": comparison,
                 "bound_scope": bound_scope,
+                "prior_total": bool(prior_total and not claim_date_anchor),
+                "explicit_daily": bool(
+                    kind == "daily" and _MODEL_ASOF_MARKER.search(value_prefix)
+                    and _MODEL_OWN_READING.search(value_prefix)
+                ),
                 "window_end_exclusive": bool(
                     kind == "interval"
                     and not claim_date_anchor
@@ -4766,7 +4961,8 @@ def validate_model_summary(
         else:
             matched_fields.append(model_field)
 
-    seen_mentions: set[tuple[Any, ...]] = set()
+    seen_scopes: set[tuple[Any, ...]] = set()
+    seen_values: set[tuple[Any, ...]] = set()
     # DAV-2383 #2: the 「由A至B」 endpoint is a same-day reading but must not be
     # collapsed into the daily row's first-match-wins slot: both values are
     # asserted by the report, so either one being wrong has to surface.
@@ -4776,23 +4972,27 @@ def validate_model_summary(
     for mention in mentions:
         model_field = str(mention["field"])
         kind = str(mention["kind"])
-        # Parity with the legacy first-match-wins extraction: compare only the
-        # first mention per (field, comparison scope). A scope is the as-of day
-        # for daily, each explicit date for dated, each N-day window for
-        # interval, and the caller window for cumulative.
+        # Any compared reading occupies its scope. Only a distinct explicit
+        # current-day assertion can add a comparison to an occupied scope.
         dedupe_key = (
             model_field,
             kind,
             mention.get("date") if kind in {"dated", "interval", "previous", "transition"} else None,
             mention.get("window_days") if kind == "interval" else None,
+            mention.get("window_start") if kind == "interval" else None,
+            bool(mention.get("window_end_exclusive") or mention.get("prior_total")) if kind == "interval" else None,
             mention.get("role"),
             mention.get("series_index") if kind == "series" else None,
             mention.get("series_start") if kind == "series" else None,
             mention.get("series_end") if kind == "series" else None,
         )
-        if dedupe_key in seen_mentions:
+        value_key = (dedupe_key, mention.get("value"))
+        if dedupe_key in seen_scopes and (
+            not mention.get("explicit_daily") or value_key in seen_values
+        ):
             continue
-        seen_mentions.add(dedupe_key)
+        seen_scopes.add(dedupe_key)
+        seen_values.add(value_key)
 
         if kind == "daily":
             _compare_mention(
@@ -5036,6 +5236,15 @@ def validate_model_summary(
                 _note_unverifiable(model_field)
                 continue
             window_end = str(mention.get("date") or requested_as_of or "")
+            if mention.get("prior_total") and window_end:
+                prior_end = _structured_previous_date(records, model_field, selected_source, window_end)
+                if prior_end:
+                    prior = _interval_summary_across_sources(
+                        records, window=window, field=selected_field,
+                        source=selected_source, window_end=prior_end,
+                    )
+                    if prior.get("status") == "available":
+                        window_end = prior_end
             if mention.get("window_end_exclusive"):
                 # DAV-2373 #3: 「…连续4日净流出超1.43亿元后，11月2日转为流入」
                 # 的窗口在 11-02 之前结束，不能把 11-02 当作窗口末日。
@@ -5070,6 +5279,8 @@ def validate_model_summary(
                 {
                     "kind": "interval",
                     "window_days": window,
+                    "window_start": (interval_summary.get("dates") or [None])[0],
+                    "window_end": window_end,
                     "selected_window_days": window_days,
                     "comparison_window_days": window,
                 },
