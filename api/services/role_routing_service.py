@@ -527,62 +527,130 @@ def list_model_profiles(db: Session, user_id: str) -> List[Dict[str, Any]]:
     return res
 
 
+def _resolve_sync_provider(db: Session, user_id: str, provider_id: Optional[str]) -> Optional[ProviderDB]:
+    if provider_id:
+        return db.query(ProviderDB).filter(ProviderDB.id == provider_id, ProviderDB.user_id == user_id).first()
+    prov = (
+        db.query(ProviderDB)
+        .filter(ProviderDB.user_id == user_id, ProviderDB.enabled == True)
+        .first()
+        or db.query(ProviderDB).filter(ProviderDB.user_id == user_id).first()
+    )
+    if not prov:
+        now = _utcnow()
+        prov = ProviderDB(
+            id=uuid4().hex,
+            user_id=user_id,
+            provider_type="openai",
+            base_url=None,
+            display_name="默认厂商",
+            enabled=True,
+            created_at=now,
+            updated_at=now,
+        )
+        db.add(prov)
+        db.commit()
+        db.refresh(prov)
+    return prov
+
+
+def _prune_stale_model_profiles(
+    db: Session, user_id: str, provider: ProviderDB, listed_names: set
+) -> int:
+    """Delete unused profiles the synced gateway no longer lists, and unused
+    duplicates of a listed name. Returns the number of deleted rows.
+
+    Scope is every provider row pointing at the same gateway (type + base_url):
+    accounts accumulate several identical "默认厂商" rows and stale profiles sit
+    under all of them. Profiles still in use — role/group binding, tier default
+    or global default — are never deleted, even when unlisted, so a working
+    configuration cannot lose its model because the gateway list changed.
+    """
+    gateway = (provider.provider_type, _normalize_base_url(provider.base_url))
+    gateway_provider_ids = [
+        p.id
+        for p in db.query(ProviderDB).filter(ProviderDB.user_id == user_id).all()
+        if (p.provider_type, _normalize_base_url(p.base_url)) == gateway
+    ]
+    bound_ids = {
+        b.model_profile_id for b in db.query(RoleBindingDB).filter(RoleBindingDB.user_id == user_id).all()
+    }
+    candidates = (
+        db.query(ModelProfileDB)
+        .filter(ModelProfileDB.user_id == user_id, ModelProfileDB.provider_id.in_(gateway_provider_ids))
+        .all()
+    )
+    unused = [p for p in candidates if p.id not in bound_ids and p.tier is None and not p.is_default]
+    # Keep the plain entry when duplicates exist: leftover rows labelled
+    # "推理模型 (x)" lost their tier long ago and only mislead in the picker.
+    # str(): rows added in this session carry tz-aware timestamps while stored
+    # rows come back naive; comparing the two raw would raise TypeError.
+    unused.sort(key=lambda p: (p.display_name != p.model_name, str(p.created_at or ""), p.id))
+    kept_names: set = set()
+    stale = []
+    for p in unused:
+        if p.model_name in listed_names and p.model_name not in kept_names:
+            kept_names.add(p.model_name)
+        else:
+            stale.append(p)
+    for p in stale:
+        db.delete(p)
+    if stale:
+        logger.info(
+            "Pruned %d stale model profiles for user %s (gateway lists %d models)",
+            len(stale), user_id, len(listed_names),
+        )
+    return len(stale)
+
+
 def sync_model_profiles_from_names(
     db: Session,
     user_id: str,
     model_names: List[str],
     provider_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Batch ensure ModelProfiles exist for a list of model names for the user."""
+    """Make the user's ModelProfiles mirror the fetched gateway model list.
+
+    Adds profiles for newly listed models and prunes ones the gateway no longer
+    lists. Before pruning existed the role picker accumulated 1,000+ dead
+    entries (2026-12-02). An empty list never prunes: a failed or partial fetch
+    must not wipe the picker.
+    """
     migrate_legacy_user_llm_config(db, user_id)
-    if not provider_id:
-        prov = (
-            db.query(ProviderDB)
-            .filter(ProviderDB.user_id == user_id, ProviderDB.enabled == True)
-            .first()
-            or db.query(ProviderDB).filter(ProviderDB.user_id == user_id).first()
-        )
-        if not prov:
-            now = _utcnow()
-            prov = ProviderDB(
-                id=uuid4().hex,
-                user_id=user_id,
-                provider_type="openai",
-                base_url=None,
-                display_name="默认厂商",
-                enabled=True,
-                created_at=now,
-                updated_at=now,
-            )
-            db.add(prov)
-            db.commit()
-            db.refresh(prov)
-        provider_id = prov.id
+    provider = _resolve_sync_provider(db, user_id, provider_id)
+    if provider is None:
+        return list_model_profiles(db, user_id)
 
-    existing_profiles = db.query(ModelProfileDB).filter(ModelProfileDB.user_id == user_id).all()
-    existing_names = {p.model_name for p in existing_profiles}
-
-    now = _utcnow()
-    added = False
+    listed: List[str] = []
     for m in model_names:
         m_clean = (m or "").strip()
-        if m_clean and m_clean not in existing_names:
-            profile_id = uuid4().hex
-            new_profile = ModelProfileDB(
-                id=profile_id,
-                user_id=user_id,
-                provider_id=provider_id,
-                model_name=m_clean,
-                display_name=f"{m_clean}",
-                is_default=False,
-                created_at=now,
-                updated_at=now,
-            )
-            db.add(new_profile)
-            existing_names.add(m_clean)
-            added = True
+        if m_clean and m_clean not in listed:
+            listed.append(m_clean)
 
-    if added:
+    existing_names = {p.model_name for p in db.query(ModelProfileDB).filter(ModelProfileDB.user_id == user_id).all()}
+    now = _utcnow()
+    changed = False
+    for name in listed:
+        if name not in existing_names:
+            db.add(
+                ModelProfileDB(
+                    id=uuid4().hex,
+                    user_id=user_id,
+                    provider_id=provider.id,
+                    model_name=name,
+                    display_name=name,
+                    is_default=False,
+                    created_at=now,
+                    updated_at=now,
+                )
+            )
+            existing_names.add(name)
+            changed = True
+
+    if listed and _prune_stale_model_profiles(db, user_id, provider, set(listed)):
+        changed = True
+
+    if changed:
         db.commit()
 
     return list_model_profiles(db, user_id)
