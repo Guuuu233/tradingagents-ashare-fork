@@ -6,7 +6,7 @@ from langchain_openai import ChatOpenAI
 
 _logger = logging.getLogger(__name__)
 
-from .base_client import BaseLLMClient
+from .base_client import BaseLLMClient, _extract_text_from_content
 from .concurrency_gate import acquire_llm_slot, acquire_llm_slot_async
 from .validators import validate_model
 
@@ -86,8 +86,27 @@ class UnifiedChatOpenAI(ChatOpenAI):
             async for chunk in super()._astream(*args, **kwargs):
                 yield chunk
 
+    # codex/* 等模型被 langchain-openai 自动切到 Responses API，content 变成块列表；
+    # 各角色都按 str 拼接流式输出（2026-12-03 日批研究总监因此全部失败），统一规整成正文。
+    @staticmethod
+    def _normalize_content(message: Any) -> Any:
+        if isinstance(getattr(message, "content", None), list):
+            message.content = _extract_text_from_content(message.content)
+        return message
+
+    def stream(self, input: Any, config: Any = None, **kwargs: Any) -> Any:
+        for chunk in super().stream(input, config, **kwargs):
+            yield self._normalize_content(chunk)
+
+    async def astream(self, input: Any, config: Any = None, **kwargs: Any) -> Any:
+        async for chunk in super().astream(input, config, **kwargs):
+            yield self._normalize_content(chunk)
+
+    async def ainvoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:
+        return self._normalize_content(await super().ainvoke(input, config, **kwargs))
+
     def invoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:
-        result = super().invoke(input=input, config=config, **kwargs)
+        result = self._normalize_content(super().invoke(input=input, config=config, **kwargs))
         if _logger.isEnabledFor(logging.DEBUG):
             content = result.content if hasattr(result, "content") else str(result)
             _logger.debug(f"[LLM Response] model={self.model_name} length={len(content)}\n{content}")

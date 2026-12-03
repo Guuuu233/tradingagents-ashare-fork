@@ -3,32 +3,8 @@ from typing import Any, Optional
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessageChunk
 
-from .base_client import BaseLLMClient
+from .base_client import BaseLLMClient, _extract_text_from_content
 from .validators import validate_model
-
-
-def _extract_text_from_content(content):
-    """Extract text from extended thinking content blocks.
-
-    When extended thinking is enabled, Anthropic returns content as a list:
-        [{"type": "thinking", "thinking": "..."}, {"type": "text", "text": "..."}]
-    This helper extracts only the text blocks and joins them into a string.
-    """
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for block in content:
-            if isinstance(block, dict):
-                if block.get("type") == "text":
-                    parts.append(block.get("text", ""))
-                elif block.get("type") not in ("thinking",):
-                    # Unknown block type, try to get text
-                    parts.append(block.get("text", ""))
-            elif isinstance(block, str):
-                parts.append(block)
-        return "".join(parts)
-    return str(content)
 
 
 class NormalizedChatAnthropic(ChatAnthropic):
