@@ -202,6 +202,10 @@ def slim_report(row):
         rd = decode_result_data(rd_raw)
     except Exception:
         return None
+    # 进程中断回收的报告可能存 JSON 字面量 'null'（2026-12-03 实例 4 份），
+    # 与 SQL NULL 同义：无载荷，按 iter_report_rows 的 IS NOT NULL 口径一并排除。
+    if not isinstance(rd, dict):
+        return None
     slim = {
         "id": rid,
         "symbol": sym,

@@ -847,3 +847,11 @@ def test_render_a4_row_shows_official_and_true_side_by_side():
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+def test_json_null_payload_excluded_like_sql_null():
+    """2026-12-03: 启动回收的 4 份 failed 报告 result_data 为字面量 'null'，
+    曾让 scan() 在 slim["result_data"].get 处 AttributeError 崩溃。"""
+    assert m.slim_report(("r-null", "X", "2026-11-02", "failed", None, "null")) is None
+    kept = m.slim_report(("r-empty", "X", "2026-11-02", "failed", None, "{}"))
+    assert kept is not None and kept["result_data"] == {}
