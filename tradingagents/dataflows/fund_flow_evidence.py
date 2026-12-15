@@ -3831,6 +3831,46 @@ def _model_mask_amount_parens(segment: str) -> str:
     return re.sub(r"[（(][^（()）\n]*[)）]", blank, segment)
 
 
+def _model_dated_trend_item_bounds(
+    text: str, sent_start: int, number_start: int,
+    span: tuple[int, int] | None,
+) -> tuple[int, int] | None:
+    """Bind parenthesized trend readings whose entries each supply a date."""
+    if span is None:
+        return None
+    opening, closing = span
+    lead = text[sent_start:opening]
+    if (
+        not _MODEL_STREAK_PHRASE.search(lead)
+        or not _model_own_net_scope(lead)
+        or _MODEL_CUMULATIVE.search(lead)
+        or _MODEL_YI_NUMBER.search(lead)
+    ):
+        return None
+
+    item_start = opening + 1
+    item_end = closing
+    for delimiter in re.finditer(r"[、，,]", text[item_start:closing]):
+        position = opening + 1 + delimiter.start()
+        if position > number_start:
+            item_end = position
+            break
+        item_start = position + 1
+    if (item_start, item_end) == (opening + 1, closing):
+        return None
+    item = text[item_start:item_end]
+    dates = _iter_model_dates(item)
+    if len(dates) != 1:
+        return None
+    date_start, date_end = dates[0][:2]
+    if item[:date_start].strip(" \t*_`"):
+        return None
+    amount_text = item[date_end:].strip(" \t：:*_`").removesuffix("元")
+    if not _MODEL_ANY_YI_AMOUNT.fullmatch(amount_text):
+        return None
+    return item_start, item_end
+
+
 def _model_enumerated_item_bounds(
     text: str, sent_start: int, sent_end: int, number_start: int, number_end: int,
 ) -> tuple[int, int, bool] | None:
@@ -3942,6 +3982,9 @@ def _iter_model_amount_matches(
             (text.rfind(mark, 0, match.start()) for mark in ("。", "；", ";", "\n")),
             default=-1,
         ) + 1
+        if _model_dated_trend_item_bounds(text, sent_start, match.start(1), span):
+            yield "r0_net", match
+            continue
         if (
             span is not None
             and not _iter_model_dates(paren_inner)
@@ -4113,7 +4156,11 @@ def _extract_model_mentions(
             continue
         if not symbol and any(marker in clause for marker in _OUT_OF_SCOPE_MARKERS):
             continue
-        if any(start <= number_start < end for start, end in ranges):
+        dated_trend_item = None if table_scope else _model_dated_trend_item_bounds(
+            text, sent_start, number_start, _model_enclosing_paren_span(text, number_start),
+        )
+        # A date's day and the following signed value can resemble a range.
+        if not dated_trend_item and any(start <= number_start < end for start, end in ranges):
             continue
         if _model_other_source(value_prefix, earlier, header):
             continue
@@ -4213,9 +4260,13 @@ def _extract_model_mentions(
             )
         bind_sent_start, bind_sent_end = sent_start, sent_end
         bind_start, bind_end = clause_start, clause_end
-        item_scope = None if table_scope else _model_enumerated_item_bounds(
-            text, sent_start, sent_end, number_start, match.end()
-        )
+        item_scope = None
+        if dated_trend_item:
+            item_scope = (*dated_trend_item, True)
+        elif not table_scope:
+            item_scope = _model_enumerated_item_bounds(
+                text, sent_start, sent_end, number_start, match.end(),
+            )
         if item_scope is not None:
             item_start, item_end, item_has_own_date = item_scope
             if not item_has_own_date:
@@ -4226,7 +4277,7 @@ def _extract_model_mentions(
             bind_start, bind_end = item_start, item_end
             scope_clause = bind_text[bind_start:bind_end]
         # DAV-2469 P3c/P4b: 逐日序列与「从 A 递减至 B」共用的日期上下文。
-        series_scope = None if table_scope else _model_series_scope(
+        series_scope = None if table_scope or dated_trend_item else _model_series_scope(
             text, sent_start, sent_end, number_start, match.end()
         )
         chain_dates = {} if table_scope else _model_transition_chain_dates(
@@ -4236,6 +4287,7 @@ def _extract_model_mentions(
         if number_start in chain_dates and chain_date is None:
             continue
         date_origin: str | None = None
+        current_date = False
         if table_scope:
             scope_clause = " ".join(table_scope[key] for key in ("header", "field_label", "time", "content"))
             # DAV-2388 #1: 表格单元格里自带金额的括号是另一笔读数
@@ -4657,7 +4709,7 @@ def _extract_model_mentions(
                 "window_start": window_start,
                 "comparison": comparison,
                 "bound_scope": bound_scope,
-                "prior_total": bool(prior_total and not explicit_range),
+                "prior_total": bool(prior_total and not claim_date_anchor),
                 "parent_window_days": parent_window_days,
                 "window_part": relative_part[1] if parent_window_days else None,
                 "explicit_daily": bool(
@@ -4665,15 +4717,13 @@ def _extract_model_mentions(
                     and _MODEL_OWN_READING.search(value_prefix)
                 ),
                 "window_end_exclusive": bool(
-                    kind == "interval" and not prior_total and (
+                    kind == "interval" and (
                         not claim_date_anchor and (
                             _MODEL_TRANSITION_END.search(amount_suffix)
                             or _MODEL_PRIOR_STREAK.search(amount_prefix)
                         )
-                        or (
-                            not explicit_range
-                            and re.match(r"(?:元)?\s*转(?:为|成)\s*(?:当日|单日)", amount_suffix)
-                        )
+                        or prior_total and not explicit_range
+                        and re.match(r"(?:元)?\s*转(?:为|成)\s*(?:当日|单日)", amount_suffix)
                     )
                 ),
                 "previous_window_days": previous_window_days,
@@ -5408,16 +5458,7 @@ def validate_model_summary(
                     "model interval value differs from structured evidence of the same window",
                 )
                 continue
-            if mention.get("prior_total") and window_end:
-                prior_end = _structured_previous_date(records, model_field, selected_source, window_end)
-                if prior_end:
-                    prior = _interval_summary_across_sources(
-                        records, window=window, field=selected_field,
-                        source=selected_source, window_end=prior_end,
-                    )
-                    if prior.get("status") == "available":
-                        window_end = prior_end
-            elif mention.get("window_end_exclusive"):
+            if mention.get("window_end_exclusive"):
                 # DAV-2373 #3: 「…连续4日净流出超1.43亿元后，11月2日转为流入」
                 # 的窗口在 11-02 之前结束，不能把 11-02 当作窗口末日。
                 window_end = _structured_previous_date(
@@ -5426,6 +5467,15 @@ def validate_model_summary(
                 if not window_end:
                     _note_unverifiable(model_field)
                     continue
+            elif mention.get("prior_total") and window_end:
+                prior_end = _structured_previous_date(records, model_field, selected_source, window_end)
+                if prior_end:
+                    prior = _interval_summary_across_sources(
+                        records, window=window, field=selected_field,
+                        source=selected_source, window_end=prior_end,
+                    )
+                    if prior.get("status") == "available":
+                        window_end = prior_end
             cache_key = (window, window_end)
             interval_summary = interval_summary_cache.get(cache_key)
             if interval_summary is None:
