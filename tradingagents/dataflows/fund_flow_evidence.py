@@ -4156,8 +4156,11 @@ def _extract_model_mentions(
             continue
         if not symbol and any(marker in clause for marker in _OUT_OF_SCOPE_MARKERS):
             continue
-        dated_trend_item = None if table_scope else _model_dated_trend_item_bounds(
-            text, sent_start, number_start, _model_enclosing_paren_span(text, number_start),
+        dated_trend_span = None if table_scope else _model_enclosing_paren_span(
+            text, number_start,
+        )
+        dated_trend_item = _model_dated_trend_item_bounds(
+            text, sent_start, number_start, dated_trend_span,
         )
         # A date's day and the following signed value can resemble a range.
         if not dated_trend_item and any(start <= number_start < end for start, end in ranges):
@@ -4228,6 +4231,16 @@ def _extract_model_mentions(
         matched_prefix = text[max(clause_start, match.start()):number_start]
         if header and not _MODEL_OWN_READING.search(matched_prefix):
             matched_prefix += " " + header
+        if (
+            dated_trend_item
+            and dated_trend_span is not None
+            and "流入" not in matched_prefix
+            and "流出" not in matched_prefix
+        ):
+            # Later date/amount pairs share the direction of the list heading.
+            lead = text[sent_start:dated_trend_span[0]]
+            if "流入" not in lead:
+                matched_prefix = lead
         num_str = match.group(1)
         value = decimal_value(num_str)
         if value is None:
@@ -4235,8 +4248,7 @@ def _extract_model_mentions(
         if (
             "流出" in matched_prefix
             and value > 0
-            and not num_str.startswith("+")
-            and not num_str.startswith("-")
+            and not num_str.startswith(("+", "-"))
         ):
             value = -value
 
@@ -5173,6 +5185,8 @@ def validate_model_summary(
             mention.get("window_days") if kind == "interval" else None,
             mention.get("window_start") if kind == "interval" else None,
             bool(mention.get("window_end_exclusive") or mention.get("prior_total")) if kind == "interval" else None,
+            mention.get("parent_window_days") if kind == "interval" else None,
+            mention.get("window_part") if kind == "interval" else None,
             mention.get("role"),
             mention.get("series_index") if kind == "series" else None,
             mention.get("series_start") if kind == "series" else None,

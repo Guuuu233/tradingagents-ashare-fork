@@ -1,5 +1,7 @@
 """DAV-2551 attribution regressions and true-error red-team cases."""
 
+import pytest
+
 from tradingagents.dataflows.fund_flow_evidence import validate_model_summary
 
 
@@ -205,6 +207,71 @@ def test_rt4_dated_reading_in_trend_list_still_blocks():
     assert result["status"] == "mismatch"
     assert result["hard_guard"]["blocked"] is True
     assert result["mismatches"][0]["date"] == "2026-12-11"
+
+
+@pytest.mark.parametrize("next_claim", ["，", "。5日窗口："], ids=["shared", "repeated"])
+def test_r2_p1_distinct_parent_window_subwindows_are_both_checked(next_claim):
+    result = _validate(
+        f"5日窗口：主力净额 +6.68 亿元（前2日）{next_claim}主力净额 +99.99 亿元（后2日）。",
+        ROWS,
+    )
+    assert result["status"] == "mismatch"
+    assert result["hard_guard"]["blocked"] is True
+    assert [(m["model"], m["structured"]) for m in result["mismatches"]] == [("99.99", "-0.71")]
+
+
+def test_r2_p2_parent_window_and_recent_window_are_both_checked():
+    result = _validate(
+        "5日窗口：主力净额 +15.24 亿元（前3日）。"
+        "近3日累计主力净额为 +99.99 亿元。",
+        ROWS,
+    )
+    assert result["status"] == "mismatch"
+    assert result["hard_guard"]["blocked"] is True
+    assert [(m["model"], m["structured"]) for m in result["mismatches"]] == [("99.99", "7.85")]
+
+
+@pytest.mark.parametrize(
+    "first_claim",
+    ["近3日累计主力净额为 +7.85 亿元。", "4日窗口：主力净额 +18.86 亿元（前3日）。"],
+    ids=["rolling-window", "different-parent-size"],
+)
+def test_r2_p3_prior_claim_does_not_hide_different_parent_window(first_claim):
+    result = _validate(
+        f"{first_claim}5日窗口：主力净额 +99.99 亿元（前3日）。",
+        ROWS,
+    )
+    assert result["status"] == "mismatch"
+    assert result["hard_guard"]["blocked"] is True
+    assert [(m["model"], m["structured"]) for m in result["mismatches"]] == [("99.99", "15.24")]
+
+
+def test_r2_p4_unsigned_outflow_trend_items_inherit_outer_direction():
+    result = _validate(
+        "连续2日主力净流出（12-14 3.93 亿元、12-15 4.64 亿元）。",
+        [("2026-12-14", "-3.93"), ("2026-12-15", "-4.64")],
+    )
+    assert result["status"] == "matched"
+    assert result["hard_guard"]["blocked"] is False
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ("9.99", "4.64", ("-9.99", "-3.93")),
+        ("3.93", "9.99", ("-9.99", "-4.64")),
+        ("3.93", "+4.64", ("4.64", "-4.64")),
+    ],
+    ids=["first-amount", "second-amount", "explicit-plus"],
+)
+def test_r2_p4_incorrect_outflow_trend_item_is_blocked(first, second, expected):
+    result = _validate(
+        f"连续2日主力净流出（12-14 {first} 亿元、12-15 {second} 亿元）。",
+        [("2026-12-14", "-3.93"), ("2026-12-15", "-4.64")],
+    )
+    assert result["status"] == "mismatch"
+    assert result["hard_guard"]["blocked"] is True
+    assert [(m["model"], m["structured"]) for m in result["mismatches"]] == [expected]
 
 
 def test_rt5_support_scenario_keeps_explicit_today_measurement():
