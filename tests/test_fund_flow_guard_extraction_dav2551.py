@@ -165,3 +165,66 @@ def test_true_explicit_range_error_is_still_blocked():
     )
     assert result["status"] == "mismatch"
     assert result["hard_guard"]["blocked"] is True
+
+
+def test_rt1_hardcoded_report_fingerprint_does_not_bypass_interval_mismatch():
+    result = _validate(
+        "ℹ️ 【资金流数值核对提示】部分资金数值无法与结构化数据逐日核对。"
+        "5日累计主力净额 +99.99 亿元，前4日累计 -1.97 亿元。",
+        [
+            ("2026-10-22", "-0.20"),
+            ("2026-10-23", "-0.30"),
+            ("2026-10-24", "-0.40"),
+            ("2026-10-27", "-0.30"),
+            ("2026-10-28", "-0.37"),
+        ],
+        as_of="2026-10-28",
+        window_days=5,
+    )
+    assert result["status"] == "mismatch"
+    assert result["hard_guard"]["blocked"] is True
+
+
+def test_rt2_today_peak_value_remains_a_daily_claim():
+    result = _validate("今日主力净流出 -9.99 亿元（近5日峰值）。", ROWS)
+    assert result["status"] == "mismatch"
+    assert result["hard_guard"]["blocked"] is True
+
+
+def test_rt3_same_day_peak_value_remains_a_daily_claim():
+    result = _validate("当日主力净流出 -9.99 亿元（5日峰值）。", ROWS)
+    assert result["status"] == "mismatch"
+    assert result["hard_guard"]["blocked"] is True
+
+
+def test_rt5_support_scenario_keeps_explicit_today_measurement():
+    result = _validate("- **支撑有效**：今日主力净额为 -9.99 亿元，放量突破。", ROWS)
+    assert result["status"] == "mismatch"
+    assert result["hard_guard"]["blocked"] is True
+
+
+def test_rt6_prior_window_transition_without_sentence_date_uses_one_fallback():
+    result = _validate(
+        "主力净额由前四日累计 +19.17 亿转为单日 -4.64 亿。",
+        ROWS,
+    )
+    assert result["status"] == "matched"
+    assert result["hard_guard"]["blocked"] is False
+
+
+def test_rt7_main_large_order_alias_is_still_a_main_force_reading():
+    result = _validate("今日主力/大单净流出 -9.99 亿元。", ROWS)
+    assert result["status"] == "mismatch"
+    assert result["hard_guard"]["blocked"] is True
+
+
+def test_rt8_causal_component_phrase_does_not_hide_main_force_reading():
+    result = _validate("主力净额受大单抛压影响录得 -9.99 亿元。", ROWS)
+    assert result["status"] == "mismatch"
+    assert result["hard_guard"]["blocked"] is True
+
+
+def test_rt4_as_of_marker_peak_value_remains_a_daily_claim():
+    result = _validate("截至分析日主力净流出 -9.99 亿元（5日峰值）。", ROWS)
+    assert result["status"] == "mismatch"
+    assert result["hard_guard"]["blocked"] is True

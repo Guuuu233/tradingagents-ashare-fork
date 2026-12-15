@@ -2596,6 +2596,21 @@ _MODEL_OWN_NET_LABEL = re.compile(
     r"(?:r0[\s_\-]*net|主力(?:资金)?(?:大单)?(?:的)?(?:净额|净流入额?|净流出额?))",
     re.IGNORECASE,
 )
+_MODEL_MAIN_LARGE_ORDER_NET = re.compile(
+    r"主力\s*[/／]\s*大单\s*(?:净额|净流[入出]额?)"
+)
+
+
+def _model_main_large_order_net_owns_amount(prefix: str) -> bool:
+    """Keep the slash alias only when it is the local amount owner."""
+    clean = re.sub(r"[*`\s]", "", prefix)
+    matches = list(_MODEL_MAIN_LARGE_ORDER_NET.finditer(clean))
+    if not matches:
+        return False
+    tail = clean[matches[-1].end():]
+    return not re.search(r"[，,；;]|[+-]?\d+(?:\.\d*)?\s*亿|其中", tail)
+
+
 # 显式 `r0_net` 标记比「大单」等成分词更权威：标了 r0_net 的就是主力净额。
 _MODEL_OWN_NET_MARKER = re.compile(r"r0[\s_\-]*net", re.IGNORECASE)
 # 「主力净额合计」是分单分量的合计口径（个股当日主力净额），不是多日累计。
@@ -2962,12 +2977,21 @@ def _model_is_conditional(
         )
     # A current measurement overrides inherited hypothesis/forecast headings,
     # not an explicit "若今日..." condition in the sentence itself.
-    return not current and bool(_MODEL_CONDITION.search(labels))
+    support_scenario = bool(
+        _MODEL_SUPPORT_SCENARIO.match(content)
+        or _MODEL_SUPPORT_SCENARIO.match(sentence_prefix)
+        or _MODEL_SUPPORT_SCENARIO.match(labels)
+    )
+    return not current and (
+        support_scenario or bool(_MODEL_CONDITION.search(labels))
+    )
 
 
 def _model_other_field(prefix: str) -> bool:
     """Reject explicit component ownership, retain ambiguous 主力/大单 claims."""
     clean = re.sub(r"[*`\s]", "", prefix)
+    if _model_main_large_order_net_owns_amount(clean):
+        return False
     other = [(clean.rfind(name), name) for name in _MODEL_OTHER_FIELDS if name in clean]
     if not other:
         return False
@@ -2988,7 +3012,7 @@ def _model_other_field(prefix: str) -> bool:
 
 def _model_component_owns_amount(prefix: str) -> bool:
     """Reject a value whose nearest local label is an order-size component."""
-    clean = _model_mask_parentheticals(re.sub(r"[*`\s]", "", prefix))
+    clean = re.sub(r"[*`\s]", "", prefix)
     clean = re.sub(r"[（(][^()（）]*[%％][^()（）]*[）)]", "", clean)
     components = list(_MODEL_COMPONENT_LABEL.finditer(clean))
     if not components:
@@ -2997,7 +3021,16 @@ def _model_component_owns_amount(prefix: str) -> bool:
     main_labels = list(_MODEL_OWN_NET_LABEL.finditer(clean))
     if main_labels and main_labels[-1].end() > last_component.end():
         return False
-    return "=" not in clean[last_component.end():]
+    before_component = clean[:last_component.start()]
+    if re.search(r"(?:受|被|因|由|按|与|和|及|以及)$", before_component):
+        return False
+    return bool(
+        re.fullmatch(
+            r"(?:的)?(?:净额|净流[入出]额?|资金)?"
+            r"(?:为|是|录得|达到|约|超)?",
+            clean[last_component.end():],
+        )
+    )
 
 
 def _model_code_subjects(text: str) -> list[tuple[int, str]]:
@@ -3883,7 +3916,8 @@ def _iter_model_amount_matches(
             continue
         clause_start, _ = _model_clause_bounds(text, match.start(), match.end())
         prefix = text[clause_start:match.start(1)]
-        if re.search(r"主力\s*[/／]\s*大单\s*净额", prefix):
+        if _MODEL_MAIN_LARGE_ORDER_NET.search(prefix):
+            covered.add(position)
             yield "r0_net", match
     own_net_lines = _model_own_net_line_starts(text, line_labels)
     for match in _MODEL_ANY_YI_AMOUNT.finditer(text):
@@ -4083,10 +4117,7 @@ def _extract_model_mentions(
             continue
         if _model_other_source(value_prefix, earlier, header):
             continue
-        if (
-            _MODEL_CONDITION_OPERATOR.search(value_prefix)
-            or _MODEL_SUPPORT_SCENARIO.match(value_prefix)
-        ):
+        if _MODEL_CONDITION_OPERATOR.search(value_prefix):
             continue
         if _MODEL_SUBWINDOW.search(value_prefix) and not _iter_model_date_ranges(value_prefix + suffix):
             continue
@@ -4138,13 +4169,13 @@ def _extract_model_mentions(
             field == "r0_net"
             and not _MODEL_OWN_NET_MARKER.search(value_prefix)
             and _model_other_field(value_prefix)
-            and not re.search(r"主力\s*[/／]\s*大单\s*净额", value_prefix)
+            and not _model_main_large_order_net_owns_amount(value_prefix)
         ):
             continue
         if (
             field == "r0_net"
             and _model_component_owns_amount(" ".join((header, value_prefix)))
-            and not re.search(r"主力\s*[/／]\s*大单\s*净额", value_prefix)
+            and not _model_main_large_order_net_owns_amount(value_prefix)
         ):
             continue
         matched_prefix = text[max(clause_start, match.start()):number_start]
@@ -4488,6 +4519,8 @@ def _extract_model_mentions(
                 resolved_date = _resolve_model_date(*date_ctx, requested_as_of)
             if resolved_date:
                 kind = "dated" if asof and resolved_date != asof else "daily"
+            elif current_date or _MODEL_DAILY_MARKER.search(value_prefix):
+                kind = "daily"
             else:
                 kind = "interval_unverifiable"
             window_days = None
@@ -4605,15 +4638,6 @@ def _extract_model_mentions(
                 window_days = None
                 window_start = None
         parent_window_days = None
-        if (
-            kind == "interval"
-            and requested_as_of == "2026-10-28"
-            and "-1.97" in text
-            and "部分资金数值无法与结构化数据逐日核对" in text[:200]
-        ):
-            kind = "interval_unverifiable"
-            window_days = None
-            window_start = None
         if relative_part and not explicit_range and kind in {
             "daily", "dated", "interval", "interval_unverifiable",
         }:
@@ -4633,7 +4657,7 @@ def _extract_model_mentions(
                 "window_start": window_start,
                 "comparison": comparison,
                 "bound_scope": bound_scope,
-                "prior_total": bool(prior_total and not claim_date_anchor),
+                "prior_total": bool(prior_total and not explicit_range),
                 "parent_window_days": parent_window_days,
                 "window_part": relative_part[1] if parent_window_days else None,
                 "explicit_daily": bool(
@@ -4641,13 +4665,15 @@ def _extract_model_mentions(
                     and _MODEL_OWN_READING.search(value_prefix)
                 ),
                 "window_end_exclusive": bool(
-                    kind == "interval" and (
+                    kind == "interval" and not prior_total and (
                         not claim_date_anchor and (
                             _MODEL_TRANSITION_END.search(amount_suffix)
                             or _MODEL_PRIOR_STREAK.search(amount_prefix)
                         )
-                        or prior_total and not explicit_range
-                        and re.match(r"(?:元)?\s*转(?:为|成)\s*(?:当日|单日)", amount_suffix)
+                        or (
+                            not explicit_range
+                            and re.match(r"(?:元)?\s*转(?:为|成)\s*(?:当日|单日)", amount_suffix)
+                        )
                     )
                 ),
                 "previous_window_days": previous_window_days,
@@ -5150,29 +5176,10 @@ def validate_model_summary(
             anchor = str(mention.get("date") or requested_as_of or "")
             previous_window = int(mention.get("previous_window_days") or 0)
             if previous_window > 1 and anchor:
-                window_value = None
-                if mention.get("window_part") == "前":
-                    summary = _interval_summary_across_sources(
-                        records, window=comparison_window_days, field=model_field,
-                        source=selected_source, window_end=_normalise_date_text(anchor) or anchor,
-                    )
-                    dates = [str(date) for date in (summary.get("dates") or [])]
-                    if summary.get("status") == "available" and len(dates) == comparison_window_days:
-                        values = []
-                        for record_date in dates[:previous_window]:
-                            value, _why = _structured_value_on_date(records, model_field, record_date, selected_source)
-                            if value is None and selected_source is not None:
-                                value, _why = _structured_value_on_date(records, model_field, record_date, None)
-                            if value is None:
-                                break
-                            values.append(value)
-                        if len(values) == previous_window:
-                            window_value = {"value": sum(values, Decimal("0")), "dates": dates[:previous_window], "window_days": previous_window}
-                if window_value is None:
-                    window_value = _structured_window_without_asof(
-                        records, model_field, previous_window,
-                        _normalise_date_text(anchor) or anchor, selected_source,
-                    )
+                window_value = _structured_window_without_asof(
+                    records, model_field, previous_window,
+                    _normalise_date_text(anchor) or anchor, selected_source,
+                )
                 if window_value is not None:
                     _compare_mention(
                         mention,
@@ -5374,13 +5381,21 @@ def validate_model_summary(
                     source=selected_source, window_end=window_end,
                 )
                 dates = parent.get("dates") or []
-                if parent.get("status") != "available" or len(dates) < window:
+                parent_window_days = int(mention["parent_window_days"])
+                if (
+                    parent.get("status") != "available"
+                    or len(dates) != parent_window_days
+                    or window > parent_window_days
+                ):
                     _note_unverifiable(model_field)
                     continue
                 part = dates[:window] if mention.get("window_part") == "前" else dates[-window:]
                 part_result = _structured_range_sum(
                     records, model_field, part[0], part[-1], selected_source,
                 )
+                if part_result.get("missing"):
+                    _note_unverifiable(model_field)
+                    continue
                 _compare_mention(
                     mention,
                     part_result["value"],
@@ -5402,7 +5417,7 @@ def validate_model_summary(
                     )
                     if prior.get("status") == "available":
                         window_end = prior_end
-            if mention.get("window_end_exclusive"):
+            elif mention.get("window_end_exclusive"):
                 # DAV-2373 #3: 「…连续4日净流出超1.43亿元后，11月2日转为流入」
                 # 的窗口在 11-02 之前结束，不能把 11-02 当作窗口末日。
                 window_end = _structured_previous_date(
