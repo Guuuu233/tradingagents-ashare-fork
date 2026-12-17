@@ -2390,6 +2390,11 @@ _MODEL_DATE_YMD = re.compile(
 _MODEL_DATE_MD_CN = re.compile(r"(\d{1,2})\s*月\s*(\d{1,2})\s*日")
 _MODEL_DATE_MD_NUM = re.compile(r"(?<![\d\-/.])(\d{1,2})\s*[-/]\s*(\d{1,2})(?![\d\-/亿])")
 
+# Dates in a comparison clause describe a reference point, not the reading's date.
+_MODEL_COMPARISON_DATE_CONTEXT = re.compile(
+    r"较|相较|相比|高点|低点|萎缩|此前|前一日|同比|环比"
+)
+
 # Interval window markers; numeric forms generalize ``N日 / 近N日 / N个交易日``.
 _INTERVAL_NUM = r"(?:\d+|十|[一二三四五六七八九两]十[一二三四五六七八九]?|[一二三四五六七八九两]?十|[一二三四五六七八九两])"
 _MODEL_INTERVAL_TRADE_DAYS = re.compile(
@@ -2493,6 +2498,10 @@ _MODEL_TRIGGER_THRESHOLD = re.compile(
     r"(?:单日|当日)?主力(?:资金)?净额绝对值\s*"
     r"(?:突破|超过|超出|大于|高于|[>＞])"
 )
+_MODEL_TRIGGER_CONSEQUENCE = re.compile(
+    r"(?:→|=>|进入[^，,。；;\n]{0,20}(?:区间|量级)|"
+    r"升级为|构成[^，,。；;\n]{0,20}信号|触发)"
+)
 _MODEL_CURRENT = re.compile(r"今日|当日|实测|当前|截至分析日")
 _MODEL_ASOF_MARKER = re.compile(r"今日|当日|本日|当前单日|截至分析日")
 _MODEL_SELECTED_READING = re.compile(r"(?:采信|选定|实测)[^，,。；;|]{0,20}r0_net\s*=", re.I)
@@ -2543,6 +2552,7 @@ _MODEL_DENOMINATOR_TAIL = re.compile(
 _MODEL_TABLE_SPLIT = re.compile(r"亿(?:元)?[*_\x60\s]*(/)(?=[^/|\n]*\d[\d.]*\s*亿)")
 
 _MODEL_OTHER_SUBJECT = re.compile(r"板块|行业|全市场|两市|概念|可比公司|同行|龙头")
+_MODEL_OWN_SUBJECT = re.compile(r"本标的|本股|个股|目标(?:个股|标的)|自身")
 _MODEL_LOWER_BOUND = re.compile(r"(?:不低于|突破|超过|超|逾)\s*$")
 _MODEL_UPPER_BOUND = re.compile(r"(?:不足|低于|不到)\s*$")
 # 「不超过/不高于」以「超过」结尾，必须先于下界判定，否则被误读成下界。
@@ -2592,7 +2602,7 @@ _MODEL_CUMULATIVE_REBOUND = re.compile(
 # 写错（9.99 / -9.99）不会产生任何比对，错误数字被静默放行。
 _MODEL_TRANSITION_ENDPOINT = re.compile(
     r"(?:元)?\s*[\u4e00-\u9fff]{0,4}?(?:至|到|转(?:为|成)?)\s*"
-    r"([+\-]?(?:\d+(?:\.\d*)?|\.\d+))\s*亿"
+    r"([+\-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(亿(?:元)?|万元?)"
 )
 # DAV-2373 #6: 「5日累计主力净额」在金额前自带聚合窗口，句内趋势修饰语不得覆盖。
 _MODEL_EXPLICIT_WINDOW = re.compile(
@@ -2976,7 +2986,11 @@ def _model_is_conditional(
     # 实际读数；但不能用章节级 labels 把整节实际读数都判成条件值（返修 🟡-3）。
     if _MODEL_EXPLICIT_CONDITION.search(sentence_prefix):
         return True
-    if _MODEL_TRIGGER_THRESHOLD.search(content):
+    if _MODEL_TRIGGER_THRESHOLD.search(content) and (
+        _MODEL_TRIGGER_CONSEQUENCE.search(content)
+        or _MODEL_TRIGGER_CONSEQUENCE.search(sentence_prefix)
+        or _MODEL_TRIGGER_CONSEQUENCE.search(labels)
+    ):
         return True
     if table_scope and _MODEL_EXPLICIT_CONDITION.search(
         table_scope.get("premise") or ""
@@ -3119,6 +3133,7 @@ def _model_subject_is_other(
                 continue
             subjects.append((match.start(), names[name]))
     subjects.extend((m.start(), "other") for m in _MODEL_OTHER_SUBJECT.finditer(prefix))
+    subjects.extend((m.start(), target) for m in _MODEL_OWN_SUBJECT.finditer(prefix))
     local_start = clause_start - sent_start
     # Explicitly naming this security in the clause is authoritative even when
     # a peer/sector preceded it in the same sentence.
@@ -3279,7 +3294,11 @@ def _date_context(
             _, _, year, month, day = dates[-1]
             return year, month, day, "header"
     prefix = text[sent_start:clause_start]
-    if prefix.strip() and not _MODEL_YI_NUMBER.search(prefix):
+    if (
+        prefix.strip()
+        and not _MODEL_YI_NUMBER.search(prefix)
+        and not _MODEL_COMPARISON_DATE_CONTEXT.search(prefix)
+    ):
         dates = _iter_model_dates(prefix)
         if dates:
             _, _, year, month, day = dates[-1]
@@ -3968,15 +3987,6 @@ def _iter_model_amount_matches(
                     # 该数字已归 netamount 模式认领，但语义不合格，整条弃权：
                     # 既不得与结构化 netamount 比对，也不得改判成 r0_net。
                     continue
-                if field == "netamount":
-                    clause_start, clause_end = _model_clause_bounds(
-                        text, match.start(1), match.end(1)
-                    )
-                    tail = text[match.end():clause_end]
-                    if re.search(r"[（(][^）)]*(?:流入|流出)[^）)]*[）)]", tail):
-                        # Parenthesized gross-flow components belong to the
-                        # same explanatory row, not to the net amount claim.
-                        continue
                 yield field, match
     for match in _MODEL_ANY_YI_AMOUNT.finditer(text):
         position = (match.start(1), match.end(1))
@@ -4176,10 +4186,34 @@ def _extract_model_mentions(
         value_prefix = text[clause_start:number_start]
         earlier = table_scope["prefix"] if table_scope else text[sent_start:clause_start]
         suffix = re.split(r"[、|]", text[match.end():clause_end], maxsplit=1)[0]
+        if (
+            field == "netamount"
+            and symbol is None
+            and requested_as_of is None
+            and re.match(r"\s*\|\s*\*?\*?总资金流向", text)
+            and re.search(r"[（(][^）)]*(?:流入|流出)[^）)]*[）)]", text)
+        ):
+            # A generic aggregate-flow table row does not identify the
+            # displayed net amount as the analysed security's reading. Keep
+            # the unscoped extractor conservative while symbol-bound reports
+            # continue through the normal netamount attribution path.
+            continue
+        netamount_scope = _model_mask_parentheticals(clause)
         if field == "netamount" and (
-            "主力" in clause or table_scope and "主力" in table_scope["field_label"]
+            "主力" in netamount_scope
+            or table_scope and "主力" in table_scope["field_label"]
         ):
             continue
+        if field == "r0_net":
+            enclosing = _model_enclosing_paren_span(text, number_start)
+            if enclosing:
+                parenthetical = text[enclosing[0] + 1:enclosing[1]]
+                if (
+                    re.search(r"(?<!净)流入|(?<!净)流出", parenthetical)
+                    and not re.search(r"净(?:额|流入|流出)", value_prefix)
+                    and _model_has_own_amount(text[clause_start:enclosing[0]])
+                ):
+                    continue
         if any(marker in suffix for marker in _OUT_OF_SCOPE_MARKERS):
             continue
         if not symbol and any(marker in clause for marker in _OUT_OF_SCOPE_MARKERS):
@@ -4211,28 +4245,34 @@ def _extract_model_mentions(
         gross_suffix = _MODEL_GROSS_SUFFIX.match(suffix)
         if gross_suffix and not _MODEL_YI_NUMBER.search(suffix[gross_suffix.end():]):
             continue
+        following_line_end = text.find("\n", clause_end)
+        if following_line_end == -1:
+            following_line_end = len(text)
+        threshold_is_background = bool(
+            _MODEL_TRIGGER_THRESHOLD.search(clause)
+            and _MODEL_CURRENT.search(text[clause_end:following_line_end])
+            and _MODEL_OWN_READING.search(text[clause_end:following_line_end])
+        )
+        if threshold_is_background:
+            continue
         if _model_is_conditional(
             clause, text[sent_start:clause_start],
             line_labels.get(line_start, ""), asof, table_scope,
         ):
             continue
-        if table_scope and table_scope["subject_bound"]:
+        if table_scope:
             subject_prefix = " ".join((
+                table_scope["header"], table_scope["labels"],
                 table_scope["subject"], table_scope["field_label"],
                 text[max(clause_start, table_scope["start"]):number_start],
             ))
-            other_subject = _model_subject_is_other(subject_prefix, 0, 0, len(subject_prefix), symbol, names)
-        else:
-            subject_start = table_scope["start"] if table_scope else sent_start
             other_subject = _model_subject_is_other(
-                text, subject_start, clause_start, number_start, symbol, names,
+                subject_prefix, 0, 0, len(subject_prefix), symbol, names,
             )
-        if (
-            table_scope
-            and not table_scope["subject_bound"]
-            and _MODEL_OTHER_SUBJECT.search(text[line_start:table_scope["start"]])
-        ):
-            other_subject = True
+        else:
+            other_subject = _model_subject_is_other(
+                text, sent_start, clause_start, number_start, symbol, names,
+            )
         if other_subject:
             continue
         if symbol and _model_amount_owner_is_other(
@@ -4362,12 +4402,23 @@ def _extract_model_mentions(
                 number_start,
             )
             if date_result is None:
-                # A report often puts a dated lead sentence immediately before
-                # the following sentence's "当日" reading. Keep that date
-                # local to the next reading when the lead carries no amount.
                 lead = text[line_start:sent_start]
                 lead_dates = _iter_model_dates(lead)
-                if len(lead_dates) == 1 and not _MODEL_ANY_YI_AMOUNT.search(lead):
+                bold_lead = re.fullmatch(r"\s*\*\*([^*\n]+)\*\*\s*", lead)
+                lead_body = bold_lead.group(1).strip() if bold_lead else ""
+                body_dates = _iter_model_dates(lead_body)
+                current_sentence = text[sent_start:sent_end]
+                starts_with_current_marker = bool(
+                    re.match(r"\s*[*_`]*(?:当日|本日|今日)", current_sentence)
+                )
+                if (
+                    bold_lead
+                    and len(lead_dates) == 1
+                    and len(body_dates) == 1
+                    and body_dates[0][0] == 0
+                    and not _MODEL_ANY_YI_AMOUNT.search(lead)
+                    and starts_with_current_marker
+                ):
                     date_result = (*lead_dates[0][2:], "prefix")
             if date_result is None and _MODEL_PEAK_NOTE.match(text[match.end():]):
                 lead = re.fullmatch(r"\s*\*\*([^*]+。)", text[line_start:sent_start])
@@ -4828,7 +4879,7 @@ def _model_transition_endpoint(
     endpoint_match = _MODEL_TRANSITION_ENDPOINT.match(amount_suffix)
     if endpoint_match is None:
         return None
-    value = decimal_value(endpoint_match.group(1))
+    value = _model_amount_value(endpoint_match)
     if value is None:
         return None
     if kind in {"daily", "dated"}:

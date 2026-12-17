@@ -107,6 +107,141 @@ def test_06d28ef6_threshold_is_not_a_daily_reading():
 
 
 @pytest.mark.parametrize(
+    ("case", "text", "field", "value"),
+    [
+        ("RT01", "个股总净额为 -351.90 万元（流入 17.55 亿元）。", "netamount", "-0.03519"),
+        ("RT02", "本标的净流出 -351.90 万元（主力流入 17.55 亿元）。", "netamount", "-0.03519"),
+        ("RT03", "个股净额为 +4171.03 万元（流入 1.20 亿元，流出 0.78 亿元）。", "netamount", "0.417103"),
+        ("RT04", "本标的总净额为净流出 0.82 亿元（流入 2.10 亿元）。", "netamount", "-0.817463"),
+        ("RT20", "本标的净额为 -0.03519 亿元（流出 17.58 亿元）。", "netamount", "-0.03519"),
+    ],
+)
+def test_rt01_to_rt04_and_rt20_keep_net_amount_with_gross_parentheticals(
+    case, text, field, value
+):
+    result = _validate(
+        text,
+        symbol="600941.SH",
+        as_of="2026-12-17",
+        field=field,
+        value=value,
+        source="ths_instant_snapshot",
+    )
+
+    assert result["status"] == "matched", case
+    assert result["hard_guard"]["blocked"] is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "| 口径 | 数据 |\n|---|---|\n| 通信设备板块 | 本标的主力净额为 -0.82 亿元 |",
+        "| 日期 | 行业 | 本标的 | 主力净额（亿元） |\n|---|---|---|---|\n| 2026-12-17 | 通信设备板块 | 本标的 | -0.82 |",
+        "| 标签 | 数值 |\n|---|---|\n| 板块资金 | 个股主力净额为 -0.82 亿元 |",
+    ],
+)
+def test_rt05_to_rt07_nearest_own_table_subject_wins(text):
+    result = _validate(
+        text,
+        symbol="600941.SH",
+        as_of="2026-12-17",
+        field="r0_net",
+        value="-0.817463",
+        source="ths_instant_snapshot",
+    )
+
+    assert result["status"] == "matched"
+    assert result["model_daily"] == {"r0_net": "-0.82"}
+
+
+@pytest.mark.parametrize(
+    ("case", "text"),
+    [
+        ("RT09", "当日主力净额绝对值超过 5.0 亿元。"),
+        ("RT10", "单日主力资金净额绝对值突破 3.5 亿元。"),
+    ],
+)
+def test_rt09_to_rt10_standalone_absolute_threshold_is_checked(case, text):
+    result = _validate(
+        text,
+        symbol="002304.SZ",
+        as_of="2026-12-16",
+        field="r0_net",
+        value="-0.412753",
+        source="tushare_eastmoney_moneyflow_dc",
+    )
+
+    assert result["status"] == "mismatch", case
+    assert result["hard_guard"]["blocked"] is True
+
+
+def test_rt11_explicit_trigger_context_remains_conditional():
+    result = _validate(
+        "若当日主力净额绝对值超过 5.0 亿元，则触发买入信号。",
+        symbol="002304.SZ",
+        as_of="2026-12-16",
+        field="r0_net",
+        value="-0.412753",
+        source="tushare_eastmoney_moneyflow_dc",
+    )
+
+    assert result["status"] == "not_checked"
+    assert result["hard_guard"]["blocked"] is False
+
+
+@pytest.mark.parametrize(
+    ("case", "text", "as_of"),
+    [
+        ("RT12", "**2026年10月27日。**当日主力净额为 +0.5 亿元。", "2026-10-27"),
+        ("RT13", "2026年10月27日。 当日主力净额为 +0.5 亿元。", "2026-10-30"),
+        ("RT14", "（较 10月27日 高点萎缩），当日主力净额为 +0.5 亿元。", "2026-10-30"),
+        ("RT15", "**2026年10月27日。**当日主力净额为 +0.5 亿元。", "2026-10-30"),
+    ],
+)
+def test_rt12_to_rt15_date_binding_is_narrow(case, text, as_of):
+    result = _validate(
+        text,
+        symbol="600309.SH",
+        as_of=as_of,
+        field="r0_net",
+        value="0.5",
+        source="eastmoney_direct",
+    )
+
+    assert result["status"] == "matched", case
+    assert result["hard_guard"]["blocked"] is False
+
+
+def test_rt16_transition_endpoint_converts_wan_yuan():
+    result = _validate(
+        "总净额由 -5000 万元转为 +9999 万元。",
+        symbol="600519.SH",
+        as_of="2026-12-17",
+        field="netamount",
+        value="0.09999",
+        source="ths_instant_snapshot",
+    )
+
+    assert result["status"] == "mismatch"
+    assert result["hard_guard"]["blocked"] is True
+    assert result["mismatches"][0]["model"] == "0.9999"
+
+
+def test_transition_endpoint_with_correct_wan_yuan_is_matched():
+    result = _validate(
+        "总净额由 -5000 万元转为 +999.9 万元。",
+        symbol="600519.SH",
+        as_of="2026-12-17",
+        field="netamount",
+        value="0.09999",
+        source="ths_instant_snapshot",
+    )
+
+    assert result["status"] == "matched"
+    assert result["hard_guard"]["blocked"] is False
+
+
+@pytest.mark.parametrize(
     ("text", "symbol", "as_of", "field", "value", "source", "records"),
     [
         (
