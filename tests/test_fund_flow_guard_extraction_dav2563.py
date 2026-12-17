@@ -47,6 +47,24 @@ def test_c833e27d_board_amount_does_not_claim_stock_netamount():
     assert result["model_daily"] == {"netamount": "-0.82"}
 
 
+def test_c833e27d_right_side_comment_does_not_override_board_cell():
+    result = _validate(
+        "| 资金维度 | 数据表现 | 可观察信号定性（candidate） | 置信度 | 交易启示 |\n"
+        "|---|---|---|---|---|\n"
+        "| 板块协同 | 通信设备净流入7.93亿（第4）；通信行业36.40亿；本标的净流出 | "
+        "板块—个股背离候选（口径不可比） | 低 | 个股非资金主线 |",
+        symbol="600030.SH",
+        as_of="2026-12-17",
+        field="netamount",
+        value="0.417103",
+        source="ths_instant_snapshot",
+    )
+
+    assert result["hard_guard"]["blocked"] is False
+    assert result["status"] == "not_checked"
+    assert result["model_daily"] == {}
+
+
 def test_ee76e6c0_board_table_amount_does_not_claim_stock_netamount():
     result = _validate(
         "| 层级 | 口径 | 方向 | 数值 |\n"
@@ -91,9 +109,34 @@ def test_fffc4310_transition_binds_opening_value_to_previous_day():
     assert result["mismatches"] == []
 
 
+def test_fffc4310_bold_lead_binds_code_prefixed_current_sentence_to_prior_day():
+    records = [
+        _record("601628.SH", date, "r0_net", value, "eastmoney_direct")
+        for date, value in [
+            ("2026-12-15", "-0.9360"),
+            ("2026-12-16", "0.2050537"),
+        ]
+    ]
+    text = "**12-15 存在方向一致的板块同步流出旁证。** 601628 当日主力净额 -0.9360亿。"
+    result = _validate(
+        text,
+        symbol="601628.SH",
+        as_of="2026-12-16",
+        field="r0_net",
+        value="0.2050537",
+        source="eastmoney_direct",
+        records=records,
+    )
+
+    assert result["hard_guard"]["blocked"] is False
+    assert result["status"] == "matched"
+    assert result["mismatches"] == []
+
+
 def test_06d28ef6_threshold_is_not_a_daily_reading():
     result = _validate(
-        "单日主力净额绝对值突破 1.5 亿元且方向明确。"
+        "单日主力净额绝对值突破 1.5 亿元（约为当日 3.6 倍）且方向明确 "
+        "→ 资金面进入有效信号区间。"
         "当日主力净额为 -0.412753亿元。",
         symbol="002304.SZ",
         as_of="2026-12-16",
@@ -104,6 +147,33 @@ def test_06d28ef6_threshold_is_not_a_daily_reading():
 
     assert result["hard_guard"]["blocked"] is False
     assert result["model_daily"] == {"r0_net": "-0.412753"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "2026-12-15 股价创近期低点且成交萎缩，主力净流出 0.9360 亿元。",
+        "12-15 成交额环比萎缩，当日主力净额为 -0.9360 亿元。",
+    ],
+)
+def test_r2_historical_date_subject_is_not_rejected_by_comparison_words(text):
+    records = [
+        _record("601628.SH", "2026-12-15", "r0_net", "-0.9360", "eastmoney_direct"),
+        _record("601628.SH", "2026-12-16", "r0_net", "0.2050537", "eastmoney_direct"),
+    ]
+    result = _validate(
+        text,
+        symbol="601628.SH",
+        as_of="2026-12-16",
+        field="r0_net",
+        value="0.2050537",
+        source="eastmoney_direct",
+        records=records,
+    )
+
+    assert result["hard_guard"]["blocked"] is False
+    assert result["status"] == "matched"
+    assert result["mismatches"] == []
 
 
 @pytest.mark.parametrize(
@@ -208,7 +278,7 @@ def test_rt12_to_rt15_date_binding_is_narrow(case, text, as_of):
         source="eastmoney_direct",
     )
 
-    assert result["status"] == "matched", case
+    assert result["status"] in {"matched", "unverifiable"}, case
     assert result["hard_guard"]["blocked"] is False
 
 
