@@ -2263,7 +2263,7 @@ _FIELD_VALUE_PATTERNS = {
     ),
     "netamount": (
         re.compile(
-            r"(?<!主力)(?:总资金|全市场总资金|全市场资金|全市场|总)?(?:[^\n。；;，,0-9]{0,6}?)?(?:净)?(?:流入额?|流出额?|流入|流出|净额)[^\n。；;，,]{0,20}?(?:为|达|为约|约|：|:)?\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*亿"
+            r"(?<!主力)(?:总资金|全市场总资金|全市场资金|全市场|总)?(?:[^\n。；;，,0-9]{0,6}?)?(?:净)?(?:流入额?|流出额?|流入|流出|净额)[^\n。；;，,]{0,20}?(?:为|达|为约|约|：|:)?\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*(亿(?:元)?|万元?)"
         ),
     ),
 }
@@ -2314,6 +2314,17 @@ def _model_netamount_has_net_semantics(
     # （流入 17.55 亿」里的 17.55 属于括号内的毛流分量，不得冒领前面的净额。
     nearest = max(labels, key=lambda span: (span[1], span[0]))
     return nearest in net_spans
+
+
+def _model_amount_value(match: re.Match[str]) -> Decimal | None:
+    """Convert a matched model amount to canonical 亿元."""
+    value = decimal_value(match.group(1))
+    if value is None:
+        return None
+    unit = match.group(2) if match.lastindex and match.lastindex >= 2 else "亿"
+    if unit.startswith("万"):
+        value /= Decimal("10000")
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -2478,6 +2489,10 @@ _MODEL_CONDITION = re.compile(
     r"若|如果|预期|预计|预测|目标|情景|假设|路径|条件|阈值|推演|预警|触发|观察项|"
     r"能否|是否|需(?:达到|突破|维持)|维持在.*以上|[>≥].*亿元?/日"
 )
+_MODEL_TRIGGER_THRESHOLD = re.compile(
+    r"(?:单日|当日)?主力(?:资金)?净额绝对值\s*"
+    r"(?:突破|超过|超出|大于|高于|[>＞])"
+)
 _MODEL_CURRENT = re.compile(r"今日|当日|实测|当前|截至分析日")
 _MODEL_ASOF_MARKER = re.compile(r"今日|当日|本日|当前单日|截至分析日")
 _MODEL_SELECTED_READING = re.compile(r"(?:采信|选定|实测)[^，,。；;|]{0,20}r0_net\s*=", re.I)
@@ -2563,7 +2578,7 @@ _MODEL_PRIOR_PERIOD_PREFIX = re.compile(
     r"(?:较|相较于|相比|对比|相较)\s*(?:之)?[前上]\s*(?:一|1)?\s*(?:个)?\s*(?:交易)?日\s*的?\s*[*_`\s]*$"
 )
 _MODEL_PREVIOUS_VALUE_SUFFIX = re.compile(
-    r"(?:元)?\s*[\u4e00-\u9fff]{0,4}?(?:至|到)\s*[+\-]?\d"
+    r"(?:元)?\s*[\u4e00-\u9fff]{0,4}?(?:至|到|转(?:为|成)?)\s*[+\-]?\d"
 )
 
 # DAV-2478 规则 3：只有「回升/降至」这类累计值自身的升/降表述，X 才是
@@ -2576,7 +2591,7 @@ _MODEL_CUMULATIVE_REBOUND = re.compile(
 # DAV-2383 #2: 「由A缩减至B」的终点值 B 也必须成为一条当期 mention，否则把 B
 # 写错（9.99 / -9.99）不会产生任何比对，错误数字被静默放行。
 _MODEL_TRANSITION_ENDPOINT = re.compile(
-    r"(?:元)?\s*[\u4e00-\u9fff]{0,4}?(?:至|到)\s*"
+    r"(?:元)?\s*[\u4e00-\u9fff]{0,4}?(?:至|到|转(?:为|成)?)\s*"
     r"([+\-]?(?:\d+(?:\.\d*)?|\.\d+))\s*亿"
 )
 # DAV-2373 #6: 「5日累计主力净额」在金额前自带聚合窗口，句内趋势修饰语不得覆盖。
@@ -2960,6 +2975,8 @@ def _model_is_conditional(
     # DAV-2469 P2: 「触发条件/预警阈值」等显式情景即使带「当日」措辞，也不是
     # 实际读数；但不能用章节级 labels 把整节实际读数都判成条件值（返修 🟡-3）。
     if _MODEL_EXPLICIT_CONDITION.search(sentence_prefix):
+        return True
+    if _MODEL_TRIGGER_THRESHOLD.search(content):
         return True
     if table_scope and _MODEL_EXPLICIT_CONDITION.search(
         table_scope.get("premise") or ""
@@ -3951,6 +3968,15 @@ def _iter_model_amount_matches(
                     # 该数字已归 netamount 模式认领，但语义不合格，整条弃权：
                     # 既不得与结构化 netamount 比对，也不得改判成 r0_net。
                     continue
+                if field == "netamount":
+                    clause_start, clause_end = _model_clause_bounds(
+                        text, match.start(1), match.end(1)
+                    )
+                    tail = text[match.end():clause_end]
+                    if re.search(r"[（(][^）)]*(?:流入|流出)[^）)]*[）)]", tail):
+                        # Parenthesized gross-flow components belong to the
+                        # same explanatory row, not to the net amount claim.
+                        continue
                 yield field, match
     for match in _MODEL_ANY_YI_AMOUNT.finditer(text):
         position = (match.start(1), match.end(1))
@@ -4201,6 +4227,12 @@ def _extract_model_mentions(
             other_subject = _model_subject_is_other(
                 text, subject_start, clause_start, number_start, symbol, names,
             )
+        if (
+            table_scope
+            and not table_scope["subject_bound"]
+            and _MODEL_OTHER_SUBJECT.search(text[line_start:table_scope["start"]])
+        ):
+            other_subject = True
         if other_subject:
             continue
         if symbol and _model_amount_owner_is_other(
@@ -4244,7 +4276,7 @@ def _extract_model_mentions(
             if "流入" not in lead:
                 matched_prefix = lead
         num_str = match.group(1)
-        value = decimal_value(num_str)
+        value = _model_amount_value(match)
         if value is None:
             continue
         if (
@@ -4329,6 +4361,14 @@ def _extract_model_mentions(
                 bind_text, bind_sent_start, bind_sent_end, bind_start, bind_end,
                 number_start,
             )
+            if date_result is None:
+                # A report often puts a dated lead sentence immediately before
+                # the following sentence's "当日" reading. Keep that date
+                # local to the next reading when the lead carries no amount.
+                lead = text[line_start:sent_start]
+                lead_dates = _iter_model_dates(lead)
+                if len(lead_dates) == 1 and not _MODEL_ANY_YI_AMOUNT.search(lead):
+                    date_result = (*lead_dates[0][2:], "prefix")
             if date_result is None and _MODEL_PEAK_NOTE.match(text[match.end():]):
                 lead = re.fullmatch(r"\s*\*\*([^*]+。)", text[line_start:sent_start])
                 if lead and text[sent_start:].startswith("**"):
