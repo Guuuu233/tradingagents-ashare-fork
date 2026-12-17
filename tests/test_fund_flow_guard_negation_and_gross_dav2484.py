@@ -39,7 +39,38 @@ UNITS = [
     (case, unit) for case in CASES for unit in case["units"]
 ]
 
-NEGATION_TOKENS = ("严禁", "禁止", "不得", "不应", "不能", "不构成", "并非", "不宜", "切勿")
+NEGATION_TOKENS = (
+    "严禁", "禁止", "不得", "不应", "不能", "不构成", "并非", "不宜", "切勿",
+    "不输出", "不出现", "不予采纳", "不具备", "无法生成", "无法", "明确排除",
+)
+
+SNAPSHOT_REAL_TRIGGER_CLAUSES = {
+    "404027d8ad15460ba7f388dda57bea32": (
+        '**本报告不输出任何"大单净流入/净流出""主力吸筹""机构建仓""外资加仓"类表述**。订单分组统计不等于账户身份',
+    ),
+    "5010f8453a6e466ab740afe984a89b49": (
+        '明确不予采纳的解释：任何将本次净流入归因于"机构建仓""公募加仓""外资增持""主力吸筹"的表述',
+    ),
+    "2ffadb7456a64ae4b64c475061d88e02": (
+        '本报告**不具备**输出"机构建仓/外资增持/主力吸筹"等身份归因的证据基础',
+    ),
+    "03ee103517464594895cc8be2d44593a": (
+        '因此本报告**不输出任何"主力吸筹/派发""机构建仓/出货"类身份归因**',
+    ),
+    "37d1afe6bc404658845c8b8fca958fa9": (
+        '**严禁**输出"机构建仓""散户接盘""主力吸筹"等身份或行为归因',
+        '**明确排除的定性**：本报告**不**输出"主力吸筹""机构建仓""洗盘震仓""高位放量滞涨确认"等结论',
+    ),
+    "1709feddc47a4835af8cb8c65b80d5b5": (
+        '**无法生成任何"主力吸筹/派发"类候选信号**',
+    ),
+    "74d666b90ced4531ba7c0c2b276eb499": (
+        '**全文不出现任何"机构建仓/公募增持/外资流入/主力吸筹"类身份归因表述**',
+    ),
+    "d5425044ad134f17b9aace652e440a28": (
+        '全文**不输出**"机构建仓/公募增持/外资流入/主力吸筹"等任何所有权归因结论',
+    ),
+}
 
 NET_SENTENCE = (
     "当日总流入资金 17.55 亿元，总流出资金 17.58 亿元，"
@@ -110,6 +141,37 @@ def test_single_character_fei_is_not_negation():
 def test_negation_after_the_term_does_not_waive():
     assert find_non_main_force_violations("主力建仓，并非洗盘。") == ["主力建仓"]
     assert find_non_main_force_violations("主力建仓不构成事实。") == ["主力建仓"]
+
+
+@pytest.mark.parametrize("token", NEGATION_TOKENS)
+def test_extended_negation_tokens_release_the_forbidden_term(token):
+    assert find_non_main_force_violations(f"{token}主力吸筹") == []
+
+
+@pytest.mark.parametrize(
+    "report_id, text",
+    [
+        (report_id, text)
+        for report_id, clauses in SNAPSHOT_REAL_TRIGGER_CLAUSES.items()
+        for text in clauses
+    ],
+)
+def test_dec17_snapshot_real_trigger_clauses_are_released(report_id, text):
+    assert find_non_main_force_violations(text) == [], report_id
+
+
+def test_bare_exclusion_is_not_a_negation():
+    assert find_non_main_force_violations("不排除主力吸筹") == ["主力吸筹"]
+
+
+def test_markdown_emphasis_does_not_break_negation_or_forbidden_term_matching():
+    assert find_non_main_force_violations("**不**输出**主力建仓**") == []
+    assert find_non_main_force_violations("**主力建仓**已确认") == ["主力建仓"]
+
+
+def test_same_clause_assertion_after_negated_term_is_still_blocked():
+    text = "明确排除主力吸筹，但主力吸筹已确认"
+    assert find_non_main_force_violations(text) == ["主力吸筹"]
 
 
 def test_negation_in_another_clause_does_not_waive():

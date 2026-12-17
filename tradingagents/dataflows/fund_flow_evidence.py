@@ -2212,6 +2212,7 @@ _MAIN_FORCE_FORBIDDEN_TERMS = (
 
 _NEGATION_TOKENS = (
     "严禁", "禁止", "不得", "不应", "不能", "不构成", "并非", "不宜", "切勿",
+    "不输出", "不出现", "不予采纳", "不具备", "无法生成", "无法", "明确排除",
 )
 
 _CLAUSE_DELIMITER = re.compile(r"[，。；！？\n]")
@@ -2232,6 +2233,7 @@ def find_non_main_force_violations(text: str | None) -> list[str]:
     """
     if not isinstance(text, str) or not text:
         return []
+    text = re.sub(r"[*_~`]", "", text)
     violations: list[str] = []
     for clause in _CLAUSE_DELIMITER.split(text):
         for term in _MAIN_FORCE_FORBIDDEN_TERMS:
