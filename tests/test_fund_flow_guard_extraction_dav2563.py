@@ -2,7 +2,10 @@
 
 import pytest
 
-from tradingagents.dataflows.fund_flow_evidence import validate_model_summary
+from tradingagents.dataflows.fund_flow_evidence import (
+    _extract_model_mentions,
+    validate_model_summary,
+)
 
 
 def _record(symbol, date, field, value, source):
@@ -80,6 +83,42 @@ def test_ee76e6c0_board_table_amount_does_not_claim_stock_netamount():
 
     assert result["hard_guard"]["blocked"] is False
     assert result["mismatches"] == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "个股总净额 +4171 万与板块净流出 9.18 亿的方向分歧",
+        "本标的净流出 0.82 亿而行业净流入 7.93 亿。",
+        "个股当日主力净流入 0.2051 亿而板块主力净流出 9.18 亿。",
+        "本股呈现资金承压与非银金融板块净流出 9.18 亿形成共振。",
+    ],
+    ids=["C1", "C2", "C3", "C4"],
+)
+def test_ee76e6c0_other_subject_amount_is_not_extracted(text):
+    mentions = _extract_model_mentions(
+        text,
+        requested_as_of="2026-12-17",
+        symbol="600030.SH",
+    )
+
+    assert not any(
+        mention["field"] == "netamount" and mention["value_text"] == "-9.18"
+        for mention in mentions
+    )
+
+
+def test_r3_02_bold_lead_does_not_inherit_date_from_later_current_marker():
+    mentions = _extract_model_mentions(
+        "**12-01 公司召开业绩说明会。** 本标的主力净流出 9.99 亿元，当日换手率 1.2%。",
+        requested_as_of="2026-12-17",
+        symbol="600030.SH",
+    )
+
+    assert [
+        (mention["field"], mention["value_text"], mention["kind"], mention["date"])
+        for mention in mentions
+    ] == [("r0_net", "-9.99", "daily", None)]
 
 
 def test_fffc4310_transition_binds_opening_value_to_previous_day():

@@ -3137,12 +3137,13 @@ def _model_subject_is_other(
             if len(name) <= 2 and re.match(r"股份|集团|科技|公司|控股|国际|银行|证券|药业|电力|电子|工业|能源|实业|化学|材料|医药", prefix[match.end():]):
                 continue
             subjects.append((match.start(), names[name]))
+    explicit_targets = list(subjects)
     subjects.extend((m.start(), "other") for m in _MODEL_OTHER_SUBJECT.finditer(prefix))
     subjects.extend((m.start(), target) for m in _MODEL_OWN_SUBJECT.finditer(prefix))
     local_start = clause_start - sent_start
     # Explicitly naming this security in the clause is authoritative even when
     # a peer/sector preceded it in the same sentence.
-    if any(pos >= local_start and code == target for pos, code in subjects):
+    if any(pos >= local_start and code == target for pos, code in explicit_targets):
         return False
     return bool(subjects and max(subjects, key=lambda item: item[0])[1] != target)
 
@@ -4412,7 +4413,10 @@ def _extract_model_mentions(
                 body_dates = _iter_model_dates(lead_body)
                 current_sentence = text[sent_start:sent_end]
                 starts_with_bold_current = bool(
-                    re.match(r"\s*\*\*\s*(?:[^。\n]*?)?当日", current_sentence)
+                    re.match(
+                        r"\s*\*\*\s*(?:[^。\n]*?)?当日",
+                        text[sent_start:number_start],
+                    )
                 )
                 if (
                     bold_lead
