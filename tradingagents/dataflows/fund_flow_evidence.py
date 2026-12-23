@@ -2426,13 +2426,13 @@ _MODEL_AMOUNT_RANGE = re.compile(
     rf"{_MODEL_NUMBER}\s*(?:亿元?)?\s*[~～至到–-]\s*{_MODEL_NUMBER}\s*亿"
 )
 _MODEL_DATE_RANGE = re.compile(
-    r"(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*[至到–\-~与和、及]\s*"
+    r"(\d{1,2})\s*月\s*(\d{1,2})\s*日\s*[至到–\-~～与和、及]\s*"
     r"(?:(\d{1,2})\s*月\s*)?(\d{1,2})\s*日"
 )
-# 数字月日区间（「11-20 至 11-23」「11-17至11-20」）。与上面的「11月20日至
+# 数字月日区间（「11-20 至 11-23」「11-17至11-20」「12-14～12-15」）。与上面的「11月20日至
 # 11月23日」同组、同捕获顺序，便于共用同一套窗口解析。
 _MODEL_DATE_RANGE_NUM = re.compile(
-    r"(?<![\d\-/.])(\d{1,2})\s*[-/]\s*(\d{1,2})\s*日?\s*[至到–~与和、及]\s*"
+    r"(?<![\d\-/.])(\d{1,2})\s*[-/]\s*(\d{1,2})\s*日?\s*[至到–~～与和、及]\s*"
     r"(\d{1,2})\s*[-/]\s*(\d{1,2})(?![\d\-/亿])"
 )
 
@@ -2496,13 +2496,15 @@ _MODEL_CONDITION = re.compile(
     r"能否|是否|需(?:达到|突破|维持)|维持在.*以上|[>≥].*亿元?/日"
 )
 _MODEL_TRIGGER_THRESHOLD = re.compile(
-    r"(?:单日|当日)?主力(?:资金)?净额绝对值\s*"
+    r"(?:单日|当日)?主力(?:资金)?净额"
+    r"(?:绝对值|(?:\s*单日)?\s*(?:转[正负]且)?(?:净)?(?:流出|流入)规模)[*_\x60\s]*"
     r"(?:突破|超过|超出|大于|高于|[>＞])"
 )
 _MODEL_TRIGGER_CONSEQUENCE = re.compile(
     r"(?:→|=>|进入[^，,。；;\n]{0,20}(?:区间|量级)|"
     r"升级为|构成[^，,。；;\n]{0,20}信号|触发)"
 )
+_MODEL_TRIGGER_INVALIDATION = re.compile(r"作废|失效")
 _MODEL_CURRENT = re.compile(r"今日|当日|实测|当前|截至分析日")
 _MODEL_ASOF_MARKER = re.compile(r"今日|当日|本日|当前单日|截至分析日")
 _MODEL_SELECTED_READING = re.compile(r"(?:采信|选定|实测)[^，,。；;|]{0,20}r0_net\s*=", re.I)
@@ -2522,7 +2524,7 @@ _MODEL_SUBWINDOW = re.compile(
 )
 _MODEL_PRIOR_TOTAL = re.compile(
     rf"前\s*({_INTERVAL_NUM})\s*(?:个?交易日|日)\s*"
-    r"(?:主力(?:资金)?|资金|净额|的|\s)*(?:累[计积]|合计|总计)"
+    r"(?:主力(?:资金)?|资金|净额|的|[（(\s])*(?:累[计积]|合计|总计)"
 )
 _MODEL_CONDITION_OPERATOR = re.compile(r"(?:[≥≤±]|[><＞＜]=?|至少|至多)\s*[*_\x60\s]*$")
 _MODEL_SUPPORT_SCENARIO = re.compile(r"^\s*[-* ]*支撑(?:有效|失效)(?:候选)?[* ]*[：:]")
@@ -2534,6 +2536,10 @@ _MODEL_AUXILIARY_AMOUNT = re.compile(
 _MODEL_AUXILIARY_SUFFIX = re.compile(
     r"^(?:元)?[\s*_\x60]*(?:(?:以上|以下|左右|量级)?的\s*)?"
     r"(?:级\s*)?(?:流通盘|总股本|流通市值|总市值|市值|成交额|成交金额)"
+)
+_MODEL_MAGNITUDE_SUFFIX = re.compile(r"^(?:元)?[\s*_\x60]*量级")
+_MODEL_MAGNITUDE_TRANSITION_END = re.compile(
+    r"(?:由|从)[^，,。；;\n]{0,24}量级[*_\x60\s]*[\u4e00-\u9fff]{0,4}?(?:至|到|转(?:为|成)?)\s*[*_\x60\s]*$"
 )
 _MODEL_RATIO_ESTIMATE = re.compile(
     r"(?:按|依据|根据|由|用|从)[^，,。；;|]{0,30}(?:市值|成交额|比率|占比|比例|[%％])"
@@ -2554,6 +2560,25 @@ _MODEL_TABLE_SPLIT = re.compile(r"亿(?:元)?[*_\x60\s]*(/)(?=[^/|\n]*\d[\d.]*\s
 
 _MODEL_OTHER_SUBJECT = re.compile(r"板块|行业|全市场|两市|概念|可比公司|同行|龙头")
 _MODEL_OWN_SUBJECT = re.compile(r"本标的|本股|个股|目标(?:个股|标的)|自身")
+# 申万一级行业（30 个；移除高频普通词“综合”，带“综合板块/综合行业”后缀的由 _MODEL_OTHER_SUBJECT 覆盖）：
+# 未带「板块/行业」后缀时，直接充当资金流主语的行业读数（「12/15 医药生物主力资金净流出约 20.24 亿元」）不得误绑为个股。
+_MODEL_SHENWAN_L1_MULTI = (
+    "医药生物", "食品饮料", "电力设备", "机械设备", "有色金属", "石油石化",
+    "基础化工", "家用电器", "非银金融", "公用事业", "交通运输", "国防军工",
+    "农林牧渔", "建筑装饰", "商贸零售", "社会服务", "轻工制造", "美容护理",
+    "纺织服饰", "建筑材料", "计算机", "房地产",
+)
+_MODEL_SHENWAN_L1_SHORT = (
+    "电子", "煤炭", "汽车", "银行", "通信", "钢铁", "传媒", "环保",
+)
+_MODEL_SW_INDUSTRY_SUBJECT = re.compile(
+    "(?:"
+    + "|".join(re.escape(name) for name in _MODEL_SHENWAN_L1_MULTI)
+    + "|(?<![\\u4e00-\\u9fff])(?:"
+    + "|".join(re.escape(name) for name in _MODEL_SHENWAN_L1_SHORT)
+    + ")"
+    + r")(?:(?:整体|板块|行业)?(?:主力|大单|超大单|资金|单日|当日|累计)*(?:净)?(?:流入|流出|净额))"
+)
 _MODEL_LOWER_BOUND = re.compile(r"(?:不低于|突破|超过|超|逾)\s*$")
 _MODEL_UPPER_BOUND = re.compile(r"(?:不足|低于|不到)\s*$")
 # 「不超过/不高于」以「超过」结尾，必须先于下界判定，否则被误读成下界。
@@ -2995,6 +3020,8 @@ def _model_is_conditional(
         _MODEL_TRIGGER_CONSEQUENCE.search(content)
         or _MODEL_TRIGGER_CONSEQUENCE.search(sentence_prefix)
         or _MODEL_TRIGGER_CONSEQUENCE.search(labels)
+        or _MODEL_TRIGGER_INVALIDATION.search(content)
+        or _MODEL_TRIGGER_INVALIDATION.search(sentence_prefix)
     ):
         return True
     if table_scope and _MODEL_EXPLICIT_CONDITION.search(
@@ -3145,6 +3172,10 @@ def _model_subject_is_other(
     # a peer/sector preceded it in the same sentence.
     if any(pos >= local_start and code == target for pos, code in explicit_targets):
         return False
+    subjects.extend(
+        (local_start + m.start(), "other")
+        for m in _MODEL_SW_INDUSTRY_SUBJECT.finditer(clause_prefix)
+    )
     return bool(subjects and max(subjects, key=lambda item: item[0])[1] != target)
 
 
@@ -4254,6 +4285,9 @@ def _extract_model_mentions(
             or re.search(r"均值|板块|行业|指数", header)
         ):
             continue
+        magnitude_suffix = bool(_MODEL_MAGNITUDE_SUFFIX.match(suffix))
+        if magnitude_suffix and _MODEL_MAGNITUDE_TRANSITION_END.search(value_prefix):
+            continue
         gross_suffix = _MODEL_GROSS_SUFFIX.match(suffix)
         if gross_suffix and not _MODEL_YI_NUMBER.search(suffix[gross_suffix.end():]):
             continue
@@ -4466,6 +4500,38 @@ def _extract_model_mentions(
                 and date_origin in {"clause", "header", "prefix"}
             ):
                 interval = None
+            # 非累计性小标题（「近两日的背离式流入：12-17 ... +0.6119 亿元」）
+            # 只是概括随后逐日展开的主题；若冒号后的读数自带明确单日日期、
+            # 且小标题本身未声明累计/合计/总计/窗口/聚合、也无起止日期区间，
+            # 冒号后又未出现「截至/截止」，则按该单日读数核对。
+            if (
+                interval
+                and interval[2] == "header"
+                and date_origin in {"clause", "prefix"}
+                and not _MODEL_CUMULATIVE.search(
+                    bind_text[bind_sent_start:bind_start]
+                )
+            ):
+                colon_pos = min(
+                    (
+                        pos
+                        for mark in ("：", ":")
+                        if (pos := bind_text.find(mark, bind_sent_start, bind_start)) != -1
+                    ),
+                    default=-1,
+                )
+                header_text = (
+                    bind_text[bind_sent_start:colon_pos + 1]
+                    if colon_pos >= 0
+                    else ""
+                )
+                if (
+                    header_text
+                    and not re.search(r"累计|合计|总计|累加|共计|窗口|聚合", header_text)
+                    and not _iter_model_date_ranges(header_text)
+                    and not re.search(r"截至|截止", bind_text[colon_pos + 1:number_start])
+                ):
+                    interval = None
             # DAV-2469 P4a: 「创出近 5 个交易日单日净流出峰值」是回看极值，
             # 不是本金额的 5 日求和窗口。
             if (
@@ -4547,6 +4613,23 @@ def _extract_model_mentions(
             interval = None
             amount_prefix = amount_prefix[daily_transition.start():]
         prior_total = _MODEL_PRIOR_TOTAL.search(amount_prefix)
+        prior_total_before = amount_prefix[:prior_total.start()] if prior_total else ""
+        prior_total_cutoff_anchor = bool(
+            prior_total
+            and not _MODEL_ANY_YI_AMOUNT.search(prior_total_before)
+            and any(
+                re.search(r"(?:截至|截止)(?:至|到)?\s*[*_\x60\s]*$", prior_total_before[:d[0]])
+                for d in _iter_model_dates(prior_total_before)
+            )
+        )
+        prior_total_has_anchor = bool(
+            prior_total
+            and (
+                prior_total_cutoff_anchor
+                or _iter_model_date_ranges(amount_prefix[prior_total.start():])
+                or _iter_model_dates(amount_prefix[prior_total.start():])
+            )
+        )
         relative_part = _MODEL_RELATIVE_WINDOW_PART.match(amount_suffix.lstrip("元 *_`"))
         explicit_window = _model_explicit_window_days(amount_prefix)
         if prior_total and not explicit_window:
@@ -4750,21 +4833,21 @@ def _extract_model_mentions(
         current_kind = kind
         endpoint: dict[str, Any] | None = None
         previous_window_days: int | None = None
+        skip_magnitude_start = False
         if (
             _MODEL_PREVIOUS_VALUE_PREFIX.search(amount_prefix)
             and _MODEL_PREVIOUS_VALUE_SUFFIX.match(amount_suffix)
         ):
             endpoint_date = None
-            if chain_dates:
-                endpoint_match = _MODEL_TRANSITION_ENDPOINT.match(amount_suffix)
-                if endpoint_match is not None:
-                    endpoint_ctx = chain_dates.get(
-                        match.end() + endpoint_match.start(1)
+            endpoint_match = _MODEL_TRANSITION_ENDPOINT.match(amount_suffix)
+            if chain_dates and endpoint_match is not None:
+                endpoint_ctx = chain_dates.get(
+                    match.end() + endpoint_match.start(1)
+                )
+                if endpoint_ctx is not None:
+                    endpoint_date = _resolve_model_date(
+                        *endpoint_ctx, requested_as_of
                     )
-                    if endpoint_ctx is not None:
-                        endpoint_date = _resolve_model_date(
-                            *endpoint_ctx, requested_as_of
-                        )
             endpoint = _model_transition_endpoint(
                 bind_text, amount_suffix, match.end(), bind_start,
                 field=field, kind=current_kind, resolved_date=resolved_date,
@@ -4773,6 +4856,19 @@ def _extract_model_mentions(
                 window_start=window_start,
                 explicit_cumulative=bool(explicit_window),
             )
+            if magnitude_suffix:
+                # 起点为「量级」估算时跳过起点本身；仅当终点也带「量级」
+                # （如「由0.1亿元量级跳至0.8亿元量级」）时一并跳过终点，
+                # 否则保留精确终点 mention 参与核验。
+                skip_magnitude_start = True
+                if (
+                    endpoint is not None
+                    and endpoint_match is not None
+                    and _MODEL_MAGNITUDE_SUFFIX.match(
+                        amount_suffix[endpoint_match.end():]
+                    )
+                ):
+                    endpoint = None
             kind = "previous"
             # DAV-2478 规则 3：「N 日累计 … 从 X 回升/降至 Y」的 X 是同一个
             # N 日累计窗口去掉 as-of 当日后的合计，不是前一交易日的单日值。
@@ -4811,46 +4907,47 @@ def _extract_model_mentions(
                 parent_window_days = _cn_int(parent_window[1])
                 window_days = _cn_int(relative_part[2])
                 kind = "interval"
-        mentions.append(
-            {
-                "field": field,
-                "value_text": _decimal_text(value) or "",
-                "value": value,
-                "kind": kind,
-                "date": resolved_date,
-                "window_days": window_days,
-                "window_start": window_start,
-                "comparison": comparison,
-                "bound_scope": bound_scope,
-                "prior_total": bool(prior_total and not claim_date_anchor),
-                "parent_window_days": parent_window_days,
-                "window_part": relative_part[1] if parent_window_days else None,
-                "explicit_daily": bool(
-                    kind == "daily" and _MODEL_ASOF_MARKER.search(value_prefix)
-                    and _MODEL_OWN_READING.search(value_prefix)
-                ),
-                "window_end_exclusive": bool(
-                    kind == "interval" and (
-                        not claim_date_anchor and (
-                            _MODEL_TRANSITION_END.search(amount_suffix)
-                            or _MODEL_PRIOR_STREAK.search(amount_prefix)
+        if not skip_magnitude_start:
+            mentions.append(
+                {
+                    "field": field,
+                    "value_text": _decimal_text(value) or "",
+                    "value": value,
+                    "kind": kind,
+                    "date": resolved_date,
+                    "window_days": window_days,
+                    "window_start": window_start,
+                    "comparison": comparison,
+                    "bound_scope": bound_scope,
+                    "prior_total": bool(prior_total and not prior_total_has_anchor),
+                    "parent_window_days": parent_window_days,
+                    "window_part": relative_part[1] if parent_window_days else None,
+                    "explicit_daily": bool(
+                        kind == "daily" and _MODEL_ASOF_MARKER.search(value_prefix)
+                        and _MODEL_OWN_READING.search(value_prefix)
+                    ),
+                    "window_end_exclusive": bool(
+                        kind == "interval" and (
+                            not claim_date_anchor and (
+                                _MODEL_TRANSITION_END.search(amount_suffix)
+                                or _MODEL_PRIOR_STREAK.search(amount_prefix)
+                            )
+                            or prior_total and not prior_total_has_anchor and not explicit_range
+                            and re.match(r"(?:元)?\s*转(?:为|成)\s*(?:当日|单日)", amount_suffix)
                         )
-                        or prior_total and not explicit_range
-                        and re.match(r"(?:元)?\s*转(?:为|成)\s*(?:当日|单日)", amount_suffix)
-                    )
-                ),
-                "previous_window_days": previous_window_days,
-                "explicit_range": explicit_range,
-                "approximate": any(
-                    word in bind_text[max(bind_start, number_start - 15):match.end() + 15]
-                    for word in ("约", "大致", "大约", "左右", "接近", "达", "超")
-                ) or bool(re.search(
-                    r"(?:近|约|大约|接近|不足|超过|超|逾)\s*[*_`\s]*$",
-                    bind_text[bind_start:number_start],
-                )),
-                **(series_scope or {}),
-            }
-        )
+                    ),
+                    "previous_window_days": previous_window_days,
+                    "explicit_range": explicit_range,
+                    "approximate": any(
+                        word in bind_text[max(bind_start, number_start - 15):match.end() + 15]
+                        for word in ("约", "大致", "大约", "左右", "接近", "达", "超")
+                    ) or bool(re.search(
+                        r"(?:近|约|大约|接近|不足|超过|超|逾)\s*[*_`\s]*$",
+                        bind_text[bind_start:number_start],
+                    )),
+                    **(series_scope or {}),
+                }
+            )
         if endpoint is not None:
             mentions.append(endpoint)
     return mentions
