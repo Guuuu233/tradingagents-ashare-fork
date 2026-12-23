@@ -2215,7 +2215,40 @@ _NEGATION_TOKENS = (
     "不输出", "不出现", "不予采纳", "不具备", "无法生成", "无法", "明确排除",
 )
 
+# Only match explicit "无…证据支持" support-negation structures (e.g.
+# "无证据支持", "无资金分层证据支持", "无充分/有效/有力证据支持") using a
+# closed modifier whitelist so affirmative "无X" phrases (e.g. "无数",
+# "无可辩驳", "无懈可击") and cross-phrase assertions ("无抛压多项证据支持")
+# never slip past the guard. Never add bare "无", so "无疑是…", "无视…", and
+# "有无证据支持…" stay blocked.
+_NO_EVIDENCE_MODIFIER_ATOM = (
+    r"资金分层|资金流向|资金流|资金|分层|分单|分档|"
+    r"超大单|特大单|大单|中单|小单|订单|主力资金|主力|机构|席位|龙虎榜|"
+    r"账户级|账户|微观|结构化|口径|数据|指标|维度|来源|盘口|"
+    r"任何|充分|足够|有效|有力|直接|明确|确凿|可靠|实质性|实质|"
+    r"客观|量化|统计|独立|多日|历史|当日|相应|相关|额外|更多|"
+    r"的|/"
+)
+_NEGATION_PATTERNS = (
+    re.compile(
+        rf"(?<![不非没有])无(?:(?:{_NO_EVIDENCE_MODIFIER_ATOM}){{0,8}})证据支持"
+    ),
+)
+
+_CONTRAST_AFTER_NEGATION_PATTERN = re.compile(r"但|然而|却|反而|而是|不过|实则")
+
 _CLAUSE_DELIMITER = re.compile(r"[，。；！？\n]")
+
+
+def _prefix_has_negation(prefix: str) -> bool:
+    """Return True when a same-clause prefix before a term clearly negates it."""
+    if any(token in prefix for token in _NEGATION_TOKENS):
+        return True
+    for pattern in _NEGATION_PATTERNS:
+        for match in pattern.finditer(prefix):
+            if not _CONTRAST_AFTER_NEGATION_PATTERN.search(prefix[match.end():]):
+                return True
+    return False
 
 
 def find_non_main_force_violations(text: str | None) -> list[str]:
@@ -2224,7 +2257,8 @@ def find_non_main_force_violations(text: str | None) -> list[str]:
     判定规则（DAV-2484 §二.1，写死、不做语义猜测）：
 
     * 分句按 ``，。；！？`` 与换行切分；
-    * 只有否定词出现在禁词**之前**、且两者在**同一分句**内，该次命中才放行；
+    * 只有否定词或明确否定支撑结构（如 ``无…证据支持``，不含裸词 ``无``）
+      出现在禁词**之前**、且两者在**同一分句**内，该次命中才放行；
     * 禁词之后才出现的否定词不算（``主力建仓，并非洗盘`` 仍拦截）；
     * 单字「非」不在否定词表内（``主力建仓非常明显`` 仍拦截）。
 
@@ -2241,7 +2275,7 @@ def find_non_main_force_violations(text: str | None) -> list[str]:
                 continue
             index = clause.find(term)
             while index != -1:
-                if not any(token in clause[:index] for token in _NEGATION_TOKENS):
+                if not _prefix_has_negation(clause[:index]):
                     violations.append(term)
                     break
                 index = clause.find(term, index + len(term))
