@@ -2568,7 +2568,7 @@ _MODEL_AUXILIARY_AMOUNT = re.compile(
     r"(?:[+−\-]\s*)?$"
 )
 _MODEL_AUXILIARY_SUFFIX = re.compile(
-    r"^(?:元)?[\s*_\x60]*(?:(?:以上|以下|左右|量级)?的\s*)?"
+    r"^(?:元)?[\s*_\x60]*(?:(?:以上|以下|左右|量级)?的\s*|量级\s*)?"
     r"(?:级\s*)?(?:流通盘|总股本|流通市值|总市值|市值|成交额|成交金额)"
 )
 _MODEL_MAGNITUDE_SUFFIX = re.compile(r"^(?:元)?[\s*_\x60]*量级")
@@ -3318,6 +3318,78 @@ def _model_is_comparison_reference_date(prefix: str, date_start: int) -> bool:
     return bool(_MODEL_COMPARISON_NOTE.search(prefix[span[0] + 1:date_start]))
 
 
+_MODEL_SENTENCE_LEAD_PREFIX = re.compile(r"^\s*(?:[-*+]\s+)?[*_\x60]*$")
+_MODEL_PREFIX_DATE_SHIFT = re.compile(
+    r"今日|本日|今天|本交易日|分析日|最新|目前|当前|当下|如今|现在|现阶段|眼下|"
+    r"截至|截止|此前|之前|昨日|昨天|前日|上日|"
+    r"(?:前|上|下|后)(?:一|1)?(?:个)?(?:交易)?日|(?:前|后)一天|"
+    r"次日|次交易日|次个交易日|翌日|隔日|隔天|第二天|T\s*\+\s*1|"
+    r"随后|此后|之后|而后|其后|后续|紧接着",
+    re.IGNORECASE,
+)
+_MODEL_PREFIX_OWN_MAIN = re.compile(r"(?<!非)主力")
+_MODEL_PREFIX_AUX_LABEL = re.compile(r"成交额|成交金额|流通盘|总股本|流通市值|总市值|市值")
+
+
+def _model_prefix_lead_date_with_component_amounts(
+    prefix: str, value_prefix: str, *, clause: str | None = None
+) -> tuple[int | None, int, int] | None:
+    """Bind a clause to a sentence-opening date when prefix amounts are components only.
+
+    Handles single-date narratives such as:
+    - ``12-23 小单 +1.0848亿元为5日最大承接，但当日主力净流出 -0.9820亿元``
+    - ``12-23 是 5 日中唯一大单也呈净流出的交易日（-0.5773 亿），主力净流出规模最小（-1.5187 亿）``
+
+    Never hijacks multi-day rolling/cumulative windows in the current clause
+    (including trailing parentheticals such as ``（近5日累计）``), never
+    crosses temporal-shift expressions, and rejects any prefix that mentions
+    main-force readings (including ``万元`` tail segments) or whose local
+    clause attributes an amount to a non-component/auxiliary label.
+    """
+    window_text = clause if clause is not None else value_prefix
+    if (
+        _MODEL_DIRECT_WINDOW.search(window_text)
+        or _MODEL_EXPLICIT_WINDOW.search(window_text)
+        or _MODEL_INTERVAL_TRADE_DAYS.search(window_text)
+        or _MODEL_INTERVAL_NEAR_DAYS.search(window_text)
+        or _MODEL_INTERVAL_BARE_DAYS.search(window_text)
+        or _MODEL_CUMULATIVE.search(window_text)
+        or _MODEL_PRIOR_TOTAL.search(window_text)
+    ):
+        return None
+    if _iter_model_date_ranges(prefix):
+        return None
+    dates = _iter_model_dates(prefix)
+    if len(dates) != 1:
+        return None
+    date_start, date_end, year, month, day = dates[0]
+    if not _MODEL_SENTENCE_LEAD_PREFIX.match(prefix[:date_start]):
+        return None
+    if _model_is_comparison_reference_date(prefix, date_start):
+        return None
+    if _MODEL_PREFIX_DATE_SHIFT.search(prefix[date_end:] + value_prefix):
+        return None
+    after_date = prefix[date_end:]
+    if _MODEL_PREFIX_OWN_MAIN.search(after_date) or _MODEL_OWN_NET_MARKER.search(after_date):
+        return None
+    yi_matches = list(_MODEL_YI_NUMBER.finditer(prefix))
+    if not yi_matches:
+        return None
+    cursor = date_end
+    for yi_match in yi_matches:
+        local_prefix = prefix[cursor:yi_match.start()]
+        local_clause = re.split(r"[，,；;]", local_prefix)[-1]
+        if _MODEL_OWN_NET_LABEL.search(local_clause):
+            return None
+        comp_matches = list(_MODEL_COMPONENT_LABEL.finditer(local_clause))
+        if not comp_matches:
+            return None
+        if _MODEL_PREFIX_AUX_LABEL.search(local_clause[comp_matches[-1].end():]):
+            return None
+        cursor = yi_match.end()
+    return year, month, day
+
+
 def _date_context(
     text: str,
     sent_start: int,
@@ -3376,14 +3448,22 @@ def _date_context(
             _, _, year, month, day = dates[-1]
             return year, month, day, "header"
     prefix = text[sent_start:clause_start]
-    if prefix.strip() and not _MODEL_YI_NUMBER.search(prefix):
-        dates = [
-            date for date in _iter_model_dates(prefix)
-            if not _model_is_comparison_reference_date(prefix, date[0])
-        ]
-        if dates:
-            _, _, year, month, day = dates[-1]
-            return year, month, day, "prefix"
+    if prefix.strip():
+        if not _MODEL_YI_NUMBER.search(prefix):
+            dates = [
+                date for date in _iter_model_dates(prefix)
+                if not _model_is_comparison_reference_date(prefix, date[0])
+            ]
+            if dates:
+                _, _, year, month, day = dates[-1]
+                return year, month, day, "prefix"
+        else:
+            value_prefix = text[clause_start:number_start] if number_start is not None else ""
+            lead_date = _model_prefix_lead_date_with_component_amounts(
+                prefix, value_prefix, clause=clause
+            )
+            if lead_date is not None:
+                return (*lead_date, "prefix")
     suffix = text[clause_end:sent_end]
     if suffix.strip() and not _model_has_own_amount(suffix):
         dates = _iter_model_dates(suffix)
