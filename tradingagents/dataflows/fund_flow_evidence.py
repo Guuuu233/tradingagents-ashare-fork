@@ -2594,6 +2594,10 @@ _MODEL_TABLE_SPLIT = re.compile(r"亿(?:元)?[*_\x60\s]*(/)(?=[^/|\n]*\d[\d.]*\s
 
 _MODEL_OTHER_SUBJECT = re.compile(r"板块|行业|全市场|两市|概念|可比公司|同行|龙头")
 _MODEL_OWN_SUBJECT = re.compile(r"本标的|本股|个股|目标(?:个股|标的)|自身")
+# DAV-2585: 「该股/该标的」是指代词而非无条件自指，须按句内最近明确证券
+# （explicit_targets）解析归属；仅在句内无前序外部证券或最近明确证券即为
+# 目标股时才归属目标股。
+_MODEL_ANAPHORIC_SUBJECT = re.compile(r"该股|该标的")
 # 申万一级行业（30 个；移除高频普通词“综合”，带“综合板块/综合行业”后缀的由 _MODEL_OTHER_SUBJECT 覆盖）：
 # 未带「板块/行业」后缀时，直接充当资金流主语的行业读数（「12/15 医药生物主力资金净流出约 20.24 亿元」）不得误绑为个股。
 _MODEL_SHENWAN_L1_MULTI = (
@@ -2613,6 +2617,25 @@ _MODEL_SW_INDUSTRY_SUBJECT = re.compile(
     + ")"
     + r")(?:(?:整体|板块|行业)?(?:主力|大单|超大单|资金|单日|当日|累计)*(?:净)?(?:流入|流出|净额))"
 )
+# DAV-2585: 市场/交易板块主体（科创板/创业板/北交所/沪市主板/深市主板/主板）
+# 仅在直接充当资金流主语时判为外部主体，避免「作为科创板最大权重股，
+# 逆势获得 +4.54 亿元」等个股叙述被误剔除。
+_MODEL_MARKET_BOARD_SUBJECT = re.compile(
+    r"(?:科创板|创业板|北交所|沪市主板|深市主板|主板)"
+    r"(?:整体|今日|当日|单日|昨日|主力|大单|超大单|资金|累计|合计)*(?:净)?(?:流入|流出|净额)"
+)
+# DAV-2585: 同一无逗号分句内，板块主语已闭合于前序金额时，仅当后续片段为
+# 同一指标的过渡终点（「扩大至/收窄至/转为…」）才继续由该板块主语持有；
+# 其余任何后续主语/连接词（「且公司」「并本公司」「而该股」「同时」等）均
+# 终止前序板块对后续金额的占用。「背景下/之下/之际/期间」修饰语亦然。
+_MODEL_BOARD_AMOUNT_CONTINUATION = re.compile(
+    r"^(?:元)?[*_\x60\s]*"
+    r"(?:扩大|收窄|放大|缩小|缩减|回升|回落|上升|下降|降低|增加|增长|减少|增|减|降|升|跌|涨)?"
+    r"(?:至|到|转[为成]?|变[为成]?)"
+    r"(?:净?(?:流入|流出))?"
+    r"[*_\x60\s约达为近]*$"
+)
+_MODEL_BOARD_BACKGROUND_MODIFIER = re.compile(r"(?:背景|之下|之际|期间)")
 _MODEL_LOWER_BOUND = re.compile(r"(?:不低于|突破|超过|超|逾)\s*$")
 _MODEL_UPPER_BOUND = re.compile(r"(?:不足|低于|不到)\s*$")
 # 「不超过/不高于」以「超过」结尾，必须先于下界判定，否则被误读成下界。
@@ -2646,6 +2669,15 @@ _MODEL_PREVIOUS_VALUE_PREFIX = re.compile(r"(?:由|从)\s*[*_`\s]*$")
 # DAV-2388 #2: 「较前一日的 -2.84 亿元」——前一期读数，对齐上一交易日，不是当日值。
 _MODEL_PRIOR_PERIOD_PREFIX = re.compile(
     r"(?:较|相较于|相比|对比|相较)\s*(?:之)?[前上]\s*(?:一|1)?\s*(?:个)?\s*(?:交易)?日\s*的?\s*[*_`\s]*$"
+)
+# DAV-2585: 「较前日扩大约1.0342亿元」「较前日收窄约0.4514亿元」是环比变动
+# 差值，不是当日或前一日的 r0_net 绝对水平；「较前日收窄至/扩大至 X 亿元」
+# 仍表示当期水平值，不在此列。
+_MODEL_PRIOR_PERIOD_DELTA_PREFIX = re.compile(
+    r"(?:较|相较于|相比|对比|相较)\s*(?:之)?[前上昨]\s*(?:一|1)?\s*(?:个)?\s*(?:交易)?日"
+    r"(?:[^\n。；;，,|]{0,8}?)?"
+    r"(?:扩大|收窄)"
+    r"(?:了\s*约|了|约|大约|大概|近|达)?\s*[*_`\s]*$"
 )
 _MODEL_PREVIOUS_VALUE_SUFFIX = re.compile(
     r"(?:元)?\s*[\u4e00-\u9fff]{0,4}?(?:至|到|转(?:为|成)?)\s*[+\-]?\d"
@@ -3174,6 +3206,33 @@ def _model_security_names(text: str) -> dict[str, str]:
     return names
 
 
+def _model_active_board_subject_positions(
+    clause_prefix: str, local_start: int,
+) -> list[int]:
+    """Return sentence-relative starts of board subjects owning the tail amount."""
+    active: list[int] = []
+    for match in _MODEL_MARKET_BOARD_SUBJECT.finditer(clause_prefix):
+        after = clause_prefix[match.end():]
+        if _MODEL_BOARD_BACKGROUND_MODIFIER.match(after):
+            continue
+        amounts = list(_MODEL_ANY_YI_AMOUNT.finditer(after))
+        if amounts:
+            # Once the board subject closes over an earlier amount, every gap
+            # between adjacent amounts and the tail after the last amount must
+            # continue the same metric transition; any break permanently ends
+            # this board subject's scope so a later 「变为/转为/至」 cannot
+            # resurrect it.
+            segments = [
+                after[amounts[i].end():amounts[i + 1].start()]
+                for i in range(len(amounts) - 1)
+            ]
+            segments.append(after[amounts[-1].end():])
+            if not all(_MODEL_BOARD_AMOUNT_CONTINUATION.match(seg) for seg in segments):
+                continue
+        active.append(local_start + match.start())
+    return active
+
+
 def _model_subject_is_other(
     text: str, sent_start: int, clause_start: int, number_start: int,
     symbol: str | None, names: Mapping[str, str],
@@ -3182,7 +3241,14 @@ def _model_subject_is_other(
     if re.search(r"指数(?:整体)?(?:主力|资金|净流[入出])", clause_prefix):
         return True
     if not symbol:
-        return any(marker in clause_prefix for marker in _OUT_OF_SCOPE_MARKERS)
+        if any(marker in clause_prefix for marker in _OUT_OF_SCOPE_MARKERS):
+            return True
+        board_positions = _model_active_board_subject_positions(clause_prefix, 0)
+        if not board_positions:
+            return False
+        own_positions = [m.start() for m in _MODEL_OWN_SUBJECT.finditer(clause_prefix)]
+        own_positions.extend(m.start() for m in _MODEL_ANAPHORIC_SUBJECT.finditer(clause_prefix))
+        return not own_positions or board_positions[-1] > max(own_positions)
     code_match = re.search(r"\d{6}", symbol)
     target = code_match.group() if code_match else symbol
     prefix = text[sent_start:number_start]
@@ -3201,15 +3267,31 @@ def _model_subject_is_other(
     explicit_targets = list(subjects)
     subjects.extend((m.start(), "other") for m in _MODEL_OTHER_SUBJECT.finditer(prefix))
     subjects.extend((m.start(), target) for m in _MODEL_OWN_SUBJECT.finditer(prefix))
+    for match in _MODEL_ANAPHORIC_SUBJECT.finditer(prefix):
+        prior = [item for item in explicit_targets if item[0] < match.start()]
+        ref = max(prior, key=lambda item: item[0])[1] if prior else target
+        subjects.append((match.start(), ref))
     local_start = clause_start - sent_start
+    board_positions = _model_active_board_subject_positions(clause_prefix, local_start)
+    clause_explicit_targets = [
+        pos for pos, code in explicit_targets if pos >= local_start and code == target
+    ]
+    clause_own_positions = [
+        pos for pos, code in subjects if pos >= local_start and code == target
+    ]
     # Explicitly naming this security in the clause is authoritative even when
-    # a peer/sector preceded it in the same sentence.
-    if any(pos >= local_start and code == target for pos, code in explicit_targets):
+    # a peer/sector preceded it in the same sentence, unless a market board
+    # subject subsequently owns the amount (e.g. 「中芯国际（688981.SH）所在
+    # 科创板主力净流出20.37亿元。」).
+    if clause_explicit_targets and (
+        not board_positions or max(clause_own_positions) > board_positions[-1]
+    ):
         return False
     subjects.extend(
         (local_start + m.start(), "other")
         for m in _MODEL_SW_INDUSTRY_SUBJECT.finditer(clause_prefix)
     )
+    subjects.extend((pos, "other") for pos in board_positions)
     return bool(subjects and max(subjects, key=lambda item: item[0])[1] != target)
 
 
@@ -4394,6 +4476,7 @@ def _extract_model_mentions(
             suffix.startswith(("股", "手", "份", "笔"))
             or _MODEL_AUXILIARY_SUFFIX.match(suffix)
             or _MODEL_AUXILIARY_AMOUNT.search(value_prefix)
+            or _MODEL_PRIOR_PERIOD_DELTA_PREFIX.search(value_prefix)
             or _MODEL_RATIO_ESTIMATE.search(value_prefix)
             or _MODEL_DENOMINATOR_TAIL.search(value_prefix)
             or re.search(r"均值|板块|行业|指数", header)
